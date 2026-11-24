@@ -36,11 +36,13 @@ import argparse
 import io
 import json
 import logging
+import os
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -217,11 +219,40 @@ def read_last_updated() -> str | None:
         return None
 
 
-def write_last_updated(ts: str | None = None) -> str:
-    """Stamp the run as done. One timestamp covers every market."""
-    ts = ts or datetime.now().isoformat(timespec="seconds")
-    LAST_UPDATED_FILE.write_text(
-        json.dumps({"last_updated": ts}, indent=2), encoding="utf-8")
+def read_market_last_updated(market: str) -> str | None:
+    """Timestamp of the last successful update for one daily market."""
+    if market not in ("us", "india"):
+        return None
+    try:
+        raw = json.loads(LAST_UPDATED_FILE.read_text(encoding="utf-8"))
+        markets = raw.get("markets")
+        if isinstance(markets, dict) and isinstance(markets.get(market), str):
+            return markets[market]
+        if isinstance(raw.get("last_updated"), str):
+            return raw["last_updated"]
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def write_last_updated(ts: str | None = None, market: str | None = None) -> str:
+    """Stamp a run globally and, when supplied, for one daily market."""
+    ts = ts or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    existing = {"last_updated": ts}
+    try:
+        saved = json.loads(LAST_UPDATED_FILE.read_text(encoding="utf-8"))
+        if isinstance(saved, dict):
+            existing = saved
+            existing["last_updated"] = ts
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        pass
+    if market in ("us", "india"):
+        markets = existing.get("markets")
+        if not isinstance(markets, dict):
+            markets = {}
+        markets[market] = ts
+        existing["markets"] = markets
+    LAST_UPDATED_FILE.write_text(json.dumps(existing, indent=2), encoding="utf-8")
     return ts
 
 
@@ -346,7 +377,8 @@ def fetch_one(yahoo_symbol: str, out_path: Path,
 def update_prices(market: str, symbols: list[str], force: bool = False,
                   workers: int = 16, start: str | None = None,
                   period: str | None = None, interval: str = "1d",
-                  since: str | None = None):
+                  since: str | None = None,
+                  progress: Callable[[int, int], None] | None = None):
     """Step 2 for one market.
 
     force=True  -> re-download the full window and OVERWRITE every parquet.
@@ -364,6 +396,8 @@ def update_prices(market: str, symbols: list[str], force: bool = False,
             log.info("[%s] cache is fresh (%.1fh old, threshold %dh) — "
                      "skipping downloads. Use --force to reload anyway.",
                      cfg["label"], age_h, STALE_AFTER_HOURS)
+            if progress:
+                progress(len(symbols), len(symbols))
             return {}
 
     # (symbol, start, period, merge)
@@ -385,6 +419,8 @@ def update_prices(market: str, symbols: list[str], force: bool = False,
     log.info("[%s] %d tickers: %d full, %d incremental (%s)",
              cfg["label"], len(jobs), n_full, len(jobs) - n_full, inc_window)
     if not jobs:
+        if progress:
+            progress(len(symbols), len(symbols))
         return {}
 
     results: dict[str, str] = {}
@@ -399,6 +435,8 @@ def update_prices(market: str, symbols: list[str], force: bool = False,
             done += 1
             if status != "ok":
                 results[sym] = status
+            if progress:
+                progress(done, len(symbols))
             if done % 25 == 0 or done == len(jobs):
                 log.info("  %d/%d done", done, len(jobs))
     if results:
@@ -616,13 +654,36 @@ def _fail_reason(symbol: str, row: dict | None, fetch_errors: dict[str, str]) ->
     return f"Step 3 - Process failed - {symbol}: {err}"
 
 def build_scan_table(market: str, tickers: list[str],
-                     fetch_errors: dict[str, str]) -> None:
-    """Step 3 for one market: compute indicators, write the scan table parquet."""
+                     fetch_errors: dict[str, str],
+                     progress: Callable[[int, int], None] | None = None,
+                     scan_workers: int | None = None) -> None:
+    """Step 3: process tickers in parallel and write the scan table parquet."""
     cfg = MARKETS[market]
     details = get_details(market)
+    rows_by_symbol = {}
+    logical_cpus = os.cpu_count() or 1
+    requested_workers = logical_cpus if scan_workers is None else scan_workers
+    if requested_workers < 1:
+        raise ValueError("scan_workers must be at least 1")
+    workers = min(requested_workers, logical_cpus, len(tickers))
+    log.info("[%s] processing scan table with %d worker(s) (%d logical CPUs)",
+             cfg["label"], workers, logical_cpus)
+    if workers:
+        with ProcessPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                executor.submit(
+                    process_ticker, sym, details.get(sym, {}), cfg["prices"],
+                ): sym
+                for sym in tickers
+            }
+            for done, future in enumerate(as_completed(futures), 1):
+                rows_by_symbol[futures[future]] = future.result()
+                if progress:
+                    progress(done, len(tickers))
+
     rows, failed = [], []
     for sym in tickers:
-        row = process_ticker(sym, details.get(sym, {}), cfg["prices"])
+        row = rows_by_symbol.get(sym)
         if row is None or "error" in row:
             failed.append((sym, _fail_reason(sym, row, fetch_errors)))
         else:
@@ -712,6 +773,14 @@ def main():
     ap.add_argument("--force", action="store_true",
                     help="full reload: re-download from 2000 and OVERWRITE "
                          "every parquet (default is incremental append)")
+    ap.add_argument(
+        "--scan-workers", type=int, default=None,
+        help="processes for scan-table ticker work (default: logical CPU count)",
+    )
+    ap.add_argument(
+        "--download-workers", type=int, default=None,
+        help="threads for Yahoo price downloads (default: logical CPU count)",
+    )
     _add_market_args(ap)
     # Yahoo download window, passed straight through to yfinance.
     ap.add_argument("--start", default=None,
@@ -723,6 +792,10 @@ def main():
     ap.add_argument("--interval", default="1d",
                     help="Yahoo bar interval, e.g. 1d, 1wk, 1mo (default: 1d)")
     args = ap.parse_args()
+    if args.scan_workers is not None and args.scan_workers < 1:
+        ap.error("--scan-workers must be at least 1")
+    if args.download_workers is not None and args.download_workers < 1:
+        ap.error("--download-workers must be at least 1")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
                         datefmt="%H:%M:%S")
 
@@ -768,23 +841,47 @@ def main():
 
     # update_prices() skips a market whose own cache is younger than
     # STALE_AFTER_HOURS, so a quick re-run costs nothing.
+    progress_total = max(1, 2 * sum(len(items) for items in tickers.values()))
+    progress_state = {"percent": -1}
+
+    def report_progress(completed: int) -> None:
+        percent = min(99, int(completed * 100 / progress_total))
+        if percent > progress_state["percent"]:
+            progress_state["percent"] = percent
+            log.info("PROGRESS:%d/%d", completed, progress_total)
+
+    log.info("PROGRESS:0/%d", progress_total)
     fetch_errors: dict[str, dict[str, str]] = {}
+    progress_done = 0
     for m in tickers:
+        base = progress_done
         fetch_errors[m] = update_prices(
             m, tickers[m], force=args.force,
             start=args.start, period=args.period, interval=args.interval,
             since=since,
+            workers=(args.download_workers or args.scan_workers or (os.cpu_count() or 1)),
+            progress=lambda done, _total, offset=base: report_progress(offset + done),
         )
+        progress_done += len(tickers[m])
 
     # ---------------- STEP 3: indicators + scan table -------------------------
     log.info("")
     log.info("Step 3 : Adding indicators to each parquet file %s", "-" * 30)
     for m in tickers:
-        build_scan_table(m, tickers[m], fetch_errors[m])
+        base = progress_done
+        build_scan_table(
+            m, tickers[m], fetch_errors[m],
+            progress=lambda done, _total, offset=base: report_progress(offset + done),
+            scan_workers=args.scan_workers,
+        )
+        progress_done += len(tickers[m])
 
     # Stamp the run so the next incremental load knows where to resume.
     log.info("")
-    log.info("Last updated: %s", write_last_updated())
+    for m in tickers:
+        write_last_updated(market=m)
+    log.info("Last updated: %s", read_last_updated())
+    log.info("PROGRESS:%d/%d", progress_total, progress_total)
 
 
 if __name__ == "__main__":

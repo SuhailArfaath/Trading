@@ -68,9 +68,12 @@ INDICATOR: dict[str, Any] = {
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
-def _fmt_time(ts: Any) -> str:
-    """Bar timestamp -> the 'YYYY-MM-DD' string Lightweight Charts expects."""
-    return pd.Timestamp(ts).strftime("%Y-%m-%d")
+def _fmt_time(ts: Any) -> str | int:
+    """Return a daily date string or an intraday Unix timestamp for chart data."""
+    timestamp = pd.Timestamp(ts)
+    if timestamp.tzinfo is not None:
+        return int(timestamp.timestamp())
+    return timestamp.strftime("%Y-%m-%d")
 
 
 def _atr(high: np.ndarray, low: np.ndarray, close: np.ndarray,

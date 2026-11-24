@@ -68,7 +68,9 @@ A normal `pixi run update-data` is **incremental**:
 
 A ticker with no cached parquet yet still gets a full download from
 `2000-01-01`. If the timestamp is younger than 20 hours the run skips the
-downloads entirely and only rebuilds the scan table.
+downloads entirely and only rebuilds the scan table. Scan-table ticker
+processing uses a process pool sized to the user-selected worker count, capped
+at the number of tickers in the selected market and the logical CPU count.
 
 `--force` is the **only** mode that re-downloads the full 2000-onward history
 and overwrites every parquet file.
@@ -133,11 +135,33 @@ globals this build-free page expects.
 The FastAPI server (`src/api.py`) serves both the HTML page at `/` and the JSON
 scan endpoints at `/api/markets/{us,india}/scan`.
 
-The checkboxes beside the USA and India tabs choose which markets an
-incremental load updates. At least one market must remain selected; selecting
-only one also keeps the UI on that market. The selection and active market are
-stored in browser local storage, so they persist across page reloads and server
-restarts.
+The **Intraday - NIFTY 200** tab downloads five days of 1-minute Yahoo Finance
+bars on first open and caches them in
+`prices_intraday_nifty200/minute_bars.sqlite3`. With Live enabled, it checks
+for new 1-minute bars every minute, refreshes a two-minute overlap to capture
+late Yahoo updates, and upserts only those timestamps into the rolling
+five-day cache. An open NIFTY 200 chart reloads its SQLite-backed bars after
+each successful refresh, so it does not race the table's cache update. The
+Workers selector is shown to the left of Data Load and controls Yahoo
+concurrent download threads, daily scan-table processes, and intraday 1-minute
+cache updates. It lists every value from 1 through the machine's logical CPU
+count. The daily scan-table pool is additionally capped by the selected
+market's ticker count. The table and chart's 2m/5m views are aggregated from the cached
+1m bars. With Live off, opening the tab performs the initial backfill and the
+Intraday — NIFTY 200 button can refresh the cache manually. NIFTY 200
+constituents are cached in `data/tickers_nifty200_detail.json` from NSE's
+official constituents CSV; the intraday cache is separate from the daily
+parquet data.
+
+The USA, India, and Intraday NIFTY 200 checkboxes control which market tabs
+are available, and at least one must remain selected. The selection and
+active market are stored in browser local storage. Data Load has separate
+incremental-load buttons for S&P 500, NIFTY 500, and Intraday NIFTY 200; each
+button updates only its named market and shows its own progress percentage.
+
+Each button displays percentage progress. Daily market progress tracks ticker
+downloads and scan-table processing; intraday progress tracks batch download,
+cache updates, and indicator computation.
 
 Applied chart indicators, including their parameters and duplicate instances,
 are also stored in browser local storage. They remain applied when the chart is

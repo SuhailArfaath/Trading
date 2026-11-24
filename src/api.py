@@ -9,31 +9,79 @@ Endpoints:
     GET  /                              -> Trading.html (the UI)
     GET  /api/health                    -> {"status": "ok"}
     GET  /api/markets/{m}/scan          -> full scan table for one market
+    GET  /api/intraday/nifty200/config  -> CPU and Yahoo worker limits
+    POST /api/intraday/nifty200         -> refresh cached 1m bars + indicators
     GET  /api/last-updated              -> {"last_updated": "<iso>" | null}
     POST /api/refresh-index             -> run `pixi run refresh_market_index_list`
     POST /api/update-data               -> run `pixi run update-data`
+    POST /api/update-data/jobs          -> start a progress-reporting update
+    GET  /api/update-data/jobs/{id}     -> read update progress/result
+    POST /api/intraday/nifty200/jobs    -> start a progress-reporting intraday update
     GET  /logo.png                      -> the app logo
 """
 from __future__ import annotations
 
+import io
 import json
+import os
+import queue
+import re
+import sqlite3
 import subprocess
 import sys
-from datetime import datetime
+import threading
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Callable
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+import requests
+import yfinance as yf
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from get_data import MARKETS, ROOT, read_last_updated  # noqa: E402
+from get_data import (  # noqa: E402
+    MARKETS,
+    ROOT,
+    read_last_updated,
+    read_market_last_updated,
+)
 from indicators import catalogue as indicator_catalogue  # noqa: E402
 from indicators import compute as indicator_compute  # noqa: E402
 
 app = FastAPI(title="Trading")
+
+_UPDATE_JOB_LOCK = threading.Lock()
+_UPDATE_JOBS: dict[str, dict] = {}
+_ACTIVE_UPDATE_JOB: str | None = None
+_PROGRESS_LINE = re.compile(r"PROGRESS:(\d+)/(\d+)")
+_UPDATE_TIMEOUT_SECONDS = 1800
+_NIFTY200_DETAIL = ROOT / "data" / "tickers_nifty200_detail.json"
+_NIFTY200_URL = "https://archives.nseindia.com/content/indices/ind_nifty200list.csv"
+_INTRADAY_LOCK = threading.Lock()
+_INTRADAY_CACHE_DIR = ROOT / "prices_intraday_nifty200"
+_INTRADAY_CACHE_DB = _INTRADAY_CACHE_DIR / "minute_bars.sqlite3"
+_INTRADAY_INTERVALS = {"1m", "2m", "5m"}
+_INTRADAY_HISTORY_DAYS = 5
+_INDIA_ZONE = ZoneInfo("Asia/Kolkata")
+_INTRADAY_MAX_WORKERS = os.cpu_count() or 1
+_INTRADAY_OVERLAP_SECONDS = 120
+_INTRADAY_COLUMNS = [
+    {"key": "symbol", "label": "Ticker", "kind": "text"},
+    {"key": "name", "label": "Name", "kind": "text"},
+    {"key": "sector", "label": "Sector", "kind": "text"},
+    {"key": "price", "label": "Price (INR)", "kind": "num", "dec": 2},
+    {"key": "adx", "label": "ADX", "kind": "num", "dec": 2},
+    {"key": "rvol", "label": "Relative Volume", "kind": "num", "dec": 2},
+    {"key": "macd", "label": "MACD", "kind": "num", "dec": 4},
+    {"key": "stoch_rsi", "label": "Stochastic RSI", "kind": "num", "dec": 2},
+]
 
 
 @app.exception_handler(Exception)
@@ -149,10 +197,83 @@ def health() -> dict:
     return {"status": "ok"}
 
 
+def _market_closes(market: str, now: datetime) -> tuple[datetime, datetime]:
+    if market == "us":
+        zone = ZoneInfo("America/New_York")
+        close_hour, close_minute = 16, 0
+    else:
+        zone = ZoneInfo("Asia/Kolkata")
+        close_hour, close_minute = 15, 30
+    local = now.astimezone(zone)
+    close_today = local.replace(
+        hour=close_hour, minute=close_minute, second=0, microsecond=0
+    )
+
+    if local.weekday() < 5 and local < close_today:
+        next_close = close_today
+        completed = close_today - timedelta(days=1)
+        while completed.weekday() >= 5:
+            completed -= timedelta(days=1)
+    elif local.weekday() < 5:
+        completed = close_today
+        next_close = close_today + timedelta(days=1)
+        while next_close.weekday() >= 5:
+            next_close += timedelta(days=1)
+    else:
+        next_close = close_today
+        while next_close.weekday() >= 5:
+            next_close += timedelta(days=1)
+        completed = next_close - timedelta(days=1)
+        while completed.weekday() >= 5:
+            completed -= timedelta(days=1)
+
+    completed = completed.replace(
+        hour=close_hour, minute=close_minute, second=0, microsecond=0
+    )
+    next_close = next_close.replace(
+        hour=close_hour, minute=close_minute, second=0, microsecond=0
+    )
+    return next_close, completed
+
+
+def _daily_candle_status(market: str) -> dict:
+    now = datetime.now(timezone.utc)
+    next_close, completed_close = _market_closes(market, now)
+    updated = read_market_last_updated(market)
+    if updated:
+        try:
+            updated_at = datetime.fromisoformat(updated)
+            if updated_at.tzinfo is None:
+                updated_at = updated_at.replace(tzinfo=timezone.utc)
+            updated_at = updated_at.astimezone(timezone.utc)
+        except ValueError:
+            updated_at = None
+    else:
+        updated_at = None
+
+    enabled = updated_at is None or updated_at < completed_close.astimezone(timezone.utc)
+    remaining_ms = max(0, int((next_close.astimezone(timezone.utc) - now).total_seconds() * 1000))
+    if enabled:
+        remaining_ms = 0
+    return {
+        "enabled": enabled,
+        "last_updated": updated,
+        "next_close": next_close.astimezone(timezone.utc).isoformat(),
+        "completed_close": completed_close.astimezone(timezone.utc).isoformat(),
+        "remaining_ms": remaining_ms,
+    }
+
+
 @app.get("/api/last-updated")
 def last_updated() -> dict:
     """Timestamp of the last successful `update-data` run (null if never)."""
-    return {"last_updated": read_last_updated()}
+    return {
+        "last_updated": read_last_updated(),
+        "markets": {
+            market: _daily_candle_status(market)
+            for market in ("us", "india")
+        },
+    }
 
 
 def _run_task(task: str, extra: list[str] | None = None,
@@ -211,6 +332,126 @@ def _run_task(task: str, extra: list[str] | None = None,
     }, status_code=200 if proc.returncode == 0 else 500)
 
 
+def _update_job(job_id: str, **changes) -> None:
+    with _UPDATE_JOB_LOCK:
+        job = _UPDATE_JOBS.get(job_id)
+        if job is not None:
+            job.update(changes)
+
+
+def _start_progress_job(target, *args) -> JSONResponse:
+    global _ACTIVE_UPDATE_JOB
+    with _UPDATE_JOB_LOCK:
+        active = _UPDATE_JOBS.get(_ACTIVE_UPDATE_JOB)
+        if active and active["status"] == "running":
+            return JSONResponse(
+                {"ok": False, "error": "An incremental load is already running."},
+                status_code=409,
+            )
+        for old_id in list(_UPDATE_JOBS):
+            _UPDATE_JOBS.pop(old_id, None)
+
+        job_id = uuid.uuid4().hex
+        _UPDATE_JOBS[job_id] = {
+            "job_id": job_id,
+            "status": "running",
+            "ok": None,
+            "progress": 0,
+            "log": "",
+            "error": None,
+        }
+        _ACTIVE_UPDATE_JOB = job_id
+        threading.Thread(
+            target=target, args=(job_id, *args), daemon=True,
+        ).start()
+    return JSONResponse(
+        {"ok": True, "job_id": job_id, "status": "running", "progress": 0},
+        status_code=202,
+    )
+
+
+def _run_update_job(job_id: str, extra: list[str]) -> None:
+    proc = None
+    output: list[str] = []
+    try:
+        command = ["pixi", "run", "update-data", *extra]
+        try:
+            proc = subprocess.Popen(
+                command, cwd=str(ROOT), stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                errors="replace", bufsize=1,
+            )
+        except FileNotFoundError:
+            fallback = [
+                sys.executable, str(ROOT / "src" / "get_data.py"), *extra,
+            ]
+            proc = subprocess.Popen(
+                fallback, cwd=str(ROOT), stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                errors="replace", bufsize=1,
+            )
+
+        lines: queue.Queue[str | None] = queue.Queue()
+
+        def read_output() -> None:
+            try:
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        lines.put(line)
+            finally:
+                lines.put(None)
+
+        reader = threading.Thread(target=read_output, daemon=True)
+        reader.start()
+        deadline = time.monotonic() + _UPDATE_TIMEOUT_SECONDS
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                raise TimeoutError(
+                    f"update-data timed out after {_UPDATE_TIMEOUT_SECONDS}s")
+            try:
+                line = lines.get(timeout=min(1, remaining))
+            except queue.Empty:
+                if proc.poll() is not None and not reader.is_alive():
+                    break
+                continue
+            if line is None:
+                break
+
+            line = line.rstrip()
+            progress_match = _PROGRESS_LINE.search(line)
+            if progress_match:
+                completed, total = map(int, progress_match.groups())
+                percent = min(99, int(completed * 100 / total)) if total else 0
+                _update_job(job_id, progress=percent)
+            elif (line.strip() and "SSL_CERT_DIR" not in line
+                  and not line.startswith("Pixi task (")):
+                output.append(line)
+
+        returncode = proc.wait(timeout=max(1, deadline - time.monotonic()))
+        log_text = "\n".join(output).strip()
+        if returncode == 0:
+            _update_job(
+                job_id, status="completed", ok=True, progress=100,
+                log=log_text,
+            )
+        else:
+            error = log_text or f"update-data exited with status {returncode}"
+            _update_job(
+                job_id, status="failed", ok=False, error=error, log=log_text,
+            )
+    except Exception as exc:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        message = f"{type(exc).__name__}: {exc}"
+        log_text = "\n".join(output).strip()
+        _update_job(
+            job_id, status="failed", ok=False, error=message, log=log_text,
+        )
+
+
 @app.post("/api/refresh-index")
 def refresh_index(market: str | None = None):
     """Run `pixi run refresh_market_index_list` (Step 1_Refresh_Index_list).
@@ -238,8 +479,80 @@ def update_data(market: str | None = None):
     return _run_task("update-data", extra, timeout=1800)
 
 
+@app.post("/api/update-data/jobs")
+def start_update_job(market: str | None = None, scan_workers: int | None = None,
+                     download_workers: int | None = None):
+    """Start an incremental update and return its job ID for progress polling."""
+    if market is not None and market not in MARKETS:
+        return JSONResponse(
+            {"ok": False, "error": f"unknown market '{market}'"},
+            status_code=400,
+        )
+    if market in ("us", "india"):
+        status = _daily_candle_status(market)
+        if not status["enabled"]:
+            next_close = datetime.fromisoformat(status["next_close"])
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": (
+                        f"This market candle is already current. "
+                        f"Next update available after "
+                        f"{next_close.astimezone(ZoneInfo('America/New_York' if market == 'us' else 'Asia/Kolkata')).strftime('%d %b %Y, %H:%M %Z')}."
+                    ),
+                },
+                status_code=429,
+            )
+    max_workers = os.cpu_count() or 1
+    if scan_workers is not None and not 1 <= scan_workers <= max_workers:
+        return JSONResponse(
+            {"ok": False, "error": f"scan_workers must be between 1 and {max_workers}"},
+            status_code=400,
+        )
+    if download_workers is not None and not 1 <= download_workers <= max_workers:
+        return JSONResponse(
+            {"ok": False, "error": f"download_workers must be between 1 and {max_workers}"},
+            status_code=400,
+        )
+    extra = []
+    if market:
+        extra.append("--" + ("usa" if market == "us" else "india"))
+    if scan_workers is not None:
+        extra.extend(["--scan-workers", str(scan_workers)])
+    if download_workers is not None:
+        extra.extend(["--download-workers", str(download_workers)])
+
+    return _start_progress_job(_run_update_job, extra)
+
+
+@app.get("/api/update-data/jobs/{job_id}")
+def update_job_status(job_id: str):
+    with _UPDATE_JOB_LOCK:
+        job = _UPDATE_JOBS.get(job_id)
+        if job is None:
+            return JSONResponse(
+                {"ok": False, "error": "Update job not found."},
+                status_code=404,
+            )
+        return dict(job)
+
+
 @app.get("/api/markets/{market}/scan")
 def scan(market: str):
+    if market == "nifty200":
+        records = _nifty200_records()
+        columns = [
+            {"key": "symbol", "label": "Ticker", "kind": "text"},
+            {"key": "name", "label": "Name", "kind": "text"},
+        ]
+        return {
+            "market": market,
+            "label": "Intraday — NIFTY 200",
+            "currency": "INR",
+            "columns": columns,
+            "rows": [[record["symbol"], record.get("name", "")] for record in records],
+            "n": len(records),
+        }
     if market not in MARKETS:
         return JSONResponse({"error": f"unknown market '{market}'"}, status_code=404)
     p = payload(market)
@@ -251,43 +564,742 @@ def scan(market: str):
     return p
 
 
+def _nifty200_records() -> list[dict]:
+    """Load cached NIFTY 200 constituents, fetching the official NSE list once."""
+    if _NIFTY200_DETAIL.exists():
+        records = json.loads(_NIFTY200_DETAIL.read_text(encoding="utf-8"))
+        if not isinstance(records, list) or not records:
+            raise ValueError(f"{_NIFTY200_DETAIL.name} is empty or invalid")
+        return records
+
+    response = requests.get(
+        _NIFTY200_URL,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; Trading scanner)"},
+        timeout=30,
+    )
+    response.raise_for_status()
+    constituents = pd.read_csv(io.StringIO(response.text))
+    required = {"Symbol", "Company Name"}
+    if not required.issubset(constituents.columns):
+        raise ValueError("NSE NIFTY 200 constituents CSV has an unexpected format")
+    if "Series" in constituents.columns:
+        constituents = constituents[constituents["Series"].astype(str).str.strip() == "EQ"]
+    sector_column = "Industry" if "Industry" in constituents.columns else None
+    records = [
+        {
+            "symbol": str(row["Symbol"]).strip().upper(),
+            "name": str(row["Company Name"]).strip(),
+            "sector": str(row[sector_column]).strip() if sector_column else "",
+        }
+        for row in constituents.drop_duplicates(subset="Symbol").to_dict("records")
+        if str(row["Symbol"]).strip()
+    ]
+    if not records:
+        raise ValueError("NSE returned no NIFTY 200 constituents")
+    _NIFTY200_DETAIL.write_text(json.dumps(records, indent=2), encoding="utf-8")
+    return records
+
+
+def _intraday_indicators(bars: pd.DataFrame) -> dict:
+    """Compute the latest ADX, relative volume, MACD line, and Stoch RSI."""
+    high, low, close = bars["High"], bars["Low"], bars["Close"]
+    volume = bars["Volume"].fillna(0)
+    previous_close = close.shift(1)
+    true_range = pd.concat(
+        [high - low, (high - previous_close).abs(), (low - previous_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    atr = true_range.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    up_move = high.diff()
+    down_move = -low.diff()
+    plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
+    minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
+    plus_di = 100 * plus_dm.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean() / atr
+    minus_di = 100 * minus_dm.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean() / atr
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+    adx = dx.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+
+    delta = close.diff()
+    gains = delta.clip(lower=0).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    losses = (-delta.clip(upper=0)).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    rsi = 100 - 100 / (1 + gains / losses.replace(0, np.nan))
+    rsi_low = rsi.rolling(14, min_periods=14).min()
+    rsi_high = rsi.rolling(14, min_periods=14).max()
+    stoch_rsi = 100 * (rsi - rsi_low) / (rsi_high - rsi_low).replace(0, np.nan)
+
+    macd_line = close.ewm(span=12, adjust=False).mean() - close.ewm(
+        span=26, adjust=False
+    ).mean()
+    relative_volume = volume / volume.rolling(20, min_periods=20).mean().shift(1)
+    return {
+        "adx": adx.iloc[-1],
+        "rvol": relative_volume.iloc[-1],
+        "macd": macd_line.iloc[-1],
+        "stoch_rsi": stoch_rsi.iloc[-1],
+    }
+
+
+def _intraday_max_workers() -> int:
+    """Keep the network-bound Yahoo worker pool bounded on every machine."""
+    return max(1, os.cpu_count() or 1)
+
+
+def _intraday_default_workers() -> int:
+    return min(8, _intraday_max_workers())
+
+
+def _open_intraday_cache() -> sqlite3.Connection:
+    _INTRADAY_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(_INTRADAY_CACHE_DB, timeout=30)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS minute_bars (
+            symbol TEXT NOT NULL,
+            timestamp INTEGER NOT NULL,
+            open REAL NOT NULL,
+            high REAL NOT NULL,
+            low REAL NOT NULL,
+            close REAL NOT NULL,
+            volume REAL NOT NULL,
+            PRIMARY KEY (symbol, timestamp)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS intraday_table (
+            interval TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            name TEXT NOT NULL,
+            sector TEXT NOT NULL,
+            price REAL,
+            adx REAL,
+            rvol REAL,
+            macd REAL,
+            stoch_rsi REAL,
+            refreshed_at TEXT NOT NULL,
+            PRIMARY KEY (interval, symbol)
+        )
+        """
+    )
+    return connection
+
+
+def _read_intraday_cache(symbol: str) -> pd.DataFrame | None:
+    if not _INTRADAY_CACHE_DB.exists():
+        return None
+    connection = sqlite3.connect(_INTRADAY_CACHE_DB, timeout=30)
+    try:
+        bars = pd.read_sql_query(
+            """
+            SELECT timestamp, open, high, low, close, volume
+            FROM minute_bars WHERE symbol = ? ORDER BY timestamp
+            """,
+            connection,
+            params=(symbol.upper(),),
+        )
+    finally:
+        connection.close()
+    if bars.empty:
+        return None
+    bars.index = pd.to_datetime(bars.pop("timestamp"), unit="s", utc=True)
+    bars.columns = ["Open", "High", "Low", "Close", "Volume"]
+    return bars
+
+
+def _yahoo_intraday_bars(downloaded: pd.DataFrame | None,
+                         yahoo_symbol: str) -> pd.DataFrame | None:
+    if downloaded is None or downloaded.empty:
+        return None
+    bars = downloaded
+    if isinstance(bars.columns, pd.MultiIndex):
+        symbol_level = next(
+            (level for level in range(bars.columns.nlevels)
+             if yahoo_symbol in set(map(str, bars.columns.get_level_values(level)))),
+            None,
+        )
+        if symbol_level is None:
+            return None
+        bars = bars.xs(yahoo_symbol, axis=1, level=symbol_level, drop_level=True)
+
+    bars = bars.copy()
+    bars.columns = [str(column).title() for column in bars.columns]
+    required = {"Open", "High", "Low", "Close"}
+    if not required.issubset(bars.columns):
+        return None
+    bars = bars.dropna(subset=["Open", "High", "Low", "Close"])
+    bars.index = pd.to_datetime(bars.index, utc=True)
+    bars = bars[~bars.index.duplicated(keep="last")].sort_index()
+    if "Volume" not in bars.columns:
+        bars["Volume"] = 0
+    bars["Volume"] = bars["Volume"].fillna(0)
+    return bars[["Open", "High", "Low", "Close", "Volume"]]
+
+
+def _download_intraday_batch(symbols: list[str], workers: int,
+                             start: datetime | None = None) -> pd.DataFrame | None:
+    if not symbols:
+        return None
+    options = {
+        "tickers": symbols,
+        "interval": "1m",
+        "auto_adjust": True,
+        "group_by": "ticker",
+        "progress": False,
+        "threads": workers,
+        "timeout": 45,
+    }
+    if start is None:
+        options["period"] = f"{_INTRADAY_HISTORY_DAYS}d"
+    else:
+        options["start"] = start
+    return yf.download(**options)
+
+
+def _india_session_cutoff(now: datetime | None = None) -> int:
+    """Cutoff for five Indian trading sessions, anchored to 09:15 IST."""
+    utc_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    india_now = utc_now.astimezone(_INDIA_ZONE)
+    session_start = india_now.replace(
+        hour=9, minute=15, second=0, microsecond=0
+    )
+    candidate = session_start if india_now >= session_start else session_start - timedelta(days=1)
+    while candidate.weekday() >= 5:
+        candidate -= timedelta(days=1)
+    trading_days = 1
+    while trading_days < _INTRADAY_HISTORY_DAYS:
+        candidate -= timedelta(days=1)
+        if candidate.weekday() < 5:
+            trading_days += 1
+    return int(candidate.astimezone(timezone.utc).timestamp())
+
+
+def _sync_intraday_cache(workers: int,
+                         records: list[dict] | None = None,
+                         progress: Callable[[int, int], None] | None = None) -> dict:
+    records = records if records is not None else _nifty200_records()
+    symbols = [record["symbol"] for record in records]
+    if not symbols:
+        raise ValueError("NSE returned no NIFTY 200 constituents")
+
+    with _INTRADAY_LOCK:
+        connection = _open_intraday_cache()
+        try:
+            cutoff = _india_session_cutoff()
+            placeholders = ",".join("?" for _ in symbols)
+            latest = dict(connection.execute(
+                f"SELECT symbol, MAX(timestamp) FROM minute_bars "
+                f"WHERE symbol IN ({placeholders}) GROUP BY symbol",
+                symbols,
+            ).fetchall())
+
+            full_symbols = [
+                symbol for symbol in symbols
+                if latest.get(symbol) is None or latest[symbol] < cutoff
+            ]
+            incremental_symbols = [
+                symbol for symbol in symbols
+                if latest.get(symbol) is not None and latest[symbol] >= cutoff
+            ]
+
+            batches = []
+            downloaded_count = 0
+            if full_symbols:
+                downloaded = _download_intraday_batch(
+                    [symbol + ".NS" for symbol in full_symbols], workers
+                )
+                batches.append((full_symbols, downloaded))
+                downloaded_count += len(full_symbols)
+                if progress:
+                    progress(downloaded_count, len(symbols) * 3)
+            if incremental_symbols:
+                earliest = min(latest[symbol] for symbol in incremental_symbols)
+                earliest_utc = datetime.fromtimestamp(
+                    earliest - _INTRADAY_OVERLAP_SECONDS, timezone.utc
+                )
+                start = earliest_utc.astimezone(_INDIA_ZONE)
+                downloaded = _download_intraday_batch(
+                    [symbol + ".NS" for symbol in incremental_symbols],
+                    workers,
+                    start=start,
+                )
+                batches.append((incremental_symbols, downloaded))
+                downloaded_count += len(incremental_symbols)
+                if progress:
+                    progress(downloaded_count, len(symbols) * 3)
+
+            upserts = []
+            new_bars = 0
+            updated_symbols = set()
+            processed_count = 0
+            for batch_symbols, downloaded in batches:
+                for symbol in batch_symbols:
+                    bars = _yahoo_intraday_bars(downloaded, symbol + ".NS")
+                    if bars is not None and not bars.empty:
+                        timestamps = bars.index.as_unit("s").asi8
+                        bars = bars[timestamps >= cutoff]
+                        if not bars.empty:
+                            timestamps = bars.index.as_unit("s").asi8
+                            previous_latest = latest.get(symbol, -1)
+                            new_bars += int((timestamps > previous_latest).sum())
+                            updated_symbols.add(symbol)
+                            upserts.extend(
+                                (
+                                    symbol,
+                                    int(timestamp),
+                                    float(row.Open),
+                                    float(row.High),
+                                    float(row.Low),
+                                    float(row.Close),
+                                    float(row.Volume),
+                                )
+                                for timestamp, row in zip(
+                                    timestamps, bars.itertuples(index=False)
+                                )
+                            )
+                    processed_count += 1
+                    if progress:
+                        progress(
+                            downloaded_count + processed_count, len(symbols) * 3
+                        )
+
+            if upserts:
+                connection.executemany(
+                    """
+                    INSERT OR REPLACE INTO minute_bars
+                    (symbol, timestamp, open, high, low, close, volume)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    upserts,
+                )
+            connection.execute("DELETE FROM minute_bars WHERE timestamp < ?", (cutoff,))
+            connection.commit()
+            cached_stocks = connection.execute(
+                f"SELECT COUNT(DISTINCT symbol) FROM minute_bars "
+                f"WHERE symbol IN ({placeholders})",
+                symbols,
+            ).fetchone()[0]
+            cached_bars = connection.execute(
+                f"SELECT COUNT(*) FROM minute_bars WHERE symbol IN ({placeholders})",
+                symbols,
+            ).fetchone()[0]
+            if not cached_bars:
+                raise RuntimeError("Yahoo Finance returned no NIFTY 200 1-minute data")
+            latest_timestamp = connection.execute(
+                f"SELECT MAX(timestamp) FROM minute_bars "
+                f"WHERE symbol IN ({placeholders})",
+                symbols,
+            ).fetchone()[0]
+            latest_bar_ist = (
+                datetime.fromtimestamp(latest_timestamp, timezone.utc)
+                .astimezone(_INDIA_ZONE)
+                .isoformat()
+                if latest_timestamp
+                else None
+            )
+            return {
+                "cached_stocks": cached_stocks,
+                "new_bars": new_bars,
+                "updated_stocks": len(updated_symbols),
+                "workers": workers,
+                "latest_bar_ist": latest_bar_ist,
+                "source_timezone": "Asia/Kolkata",
+            }
+        finally:
+            connection.close()
+
+
+def _resample_intraday_bars(bars: pd.DataFrame, interval: str) -> pd.DataFrame:
+    if interval == "1m":
+        return bars
+    minutes = int(interval[:-1])
+    local_bars = bars.tz_convert("Asia/Kolkata")
+    resampled = local_bars.resample(
+        f"{minutes}min", origin="start_day", offset="9h15min"
+    ).agg({
+        "Open": "first",
+        "High": "max",
+        "Low": "min",
+        "Close": "last",
+        "Volume": "sum",
+    })
+    resampled = resampled.dropna(subset=["Open", "High", "Low", "Close"])
+    return resampled.tz_convert("UTC")
+
+
+def _intraday_bars(symbol: str, interval: str) -> pd.DataFrame | None:
+    """Read NIFTY 200 bars exclusively from the rolling SQLite cache."""
+    if interval not in _INTRADAY_INTERVALS:
+        raise ValueError("interval must be one of 1m, 2m, or 5m")
+    records = _nifty200_records()
+    record = next(
+        (item for item in records if item["symbol"] == symbol.upper()), None
+    )
+    if record is None:
+        return None
+
+    bars = _read_intraday_cache(record["symbol"])
+    if bars is None:
+        return None
+    return _resample_intraday_bars(bars, interval)
+
+
+@app.get("/api/intraday/nifty200/config")
+def intraday_nifty200_config():
+    cpu_count = os.cpu_count() or 1
+    return {
+        "cpu_count": cpu_count,
+        "max_workers": _intraday_max_workers(),
+        "default_workers": _intraday_default_workers(),
+    }
+
+
+def _build_intraday_response(interval: str, workers: int,
+                             progress: Callable[[int, int], None] | None = None) -> dict:
+    records = _nifty200_records()
+    cache = _sync_intraday_cache(workers, records, progress)
+    rows = []
+    snapshot_rows = []
+    total = max(1, len(records) * 3)
+    for done, record in enumerate(records, 1):
+        bars = _read_intraday_cache(record["symbol"])
+        if bars is not None:
+            bars = _resample_intraday_bars(bars, interval)
+        try:
+            if bars is None or bars.empty:
+                raise KeyError("no cached bars")
+            indicators = _intraday_indicators(bars)
+            price = bars["Close"].iloc[-1]
+        except (KeyError, ValueError):
+            indicators = {
+                "adx": None, "rvol": None, "macd": None, "stoch_rsi": None,
+            }
+            price = None
+
+        values = {
+            "symbol": record["symbol"],
+            "name": record.get("name", ""),
+            "sector": record.get("sector", ""),
+            "price": price,
+            **indicators,
+        }
+        rows.append([_py(values[column["key"]]) for column in _INTRADAY_COLUMNS])
+        snapshot_rows.append((
+            interval,
+            record["symbol"],
+            record.get("name", ""),
+            record.get("sector", ""),
+            _py(values["price"]),
+            _py(values["adx"]),
+            _py(values["rvol"]),
+            _py(values["macd"]),
+            _py(values["stoch_rsi"]),
+            datetime.now(timezone.utc).isoformat(),
+        ))
+        if progress:
+            progress(len(records) * 2 + done, total)
+
+    connection = _open_intraday_cache()
+    try:
+        connection.execute("DELETE FROM intraday_table WHERE interval = ?", (interval,))
+        connection.executemany(
+            """
+            INSERT INTO intraday_table
+            (interval, symbol, name, sector, price, adx, rvol, macd, stoch_rsi, refreshed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            snapshot_rows,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    return {
+        "market": "nifty200",
+        "label": "Intraday — NIFTY 200",
+        "currency": "INR",
+        "interval": interval,
+        "refreshed_at": datetime.now(timezone.utc).isoformat(),
+        "n": len(rows),
+        "cache": cache,
+        "columns": _INTRADAY_COLUMNS,
+        "rows": rows,
+    }
+
+
+def _build_cached_intraday_response(interval: str) -> dict:
+    """Build the table from SQLite without contacting Yahoo or spawning workers."""
+    records = _nifty200_records()
+    connection = _open_intraday_cache()
+    try:
+        snapshot = pd.read_sql_query(
+            """
+            SELECT symbol, name, sector, price, adx, rvol, macd, stoch_rsi,
+                   refreshed_at
+            FROM intraday_table
+            WHERE interval = ?
+            ORDER BY rowid
+            """,
+            connection,
+            params=(interval,),
+        )
+        latest_row = connection.execute(
+            "SELECT MAX(timestamp) FROM minute_bars"
+        ).fetchone()
+    finally:
+        connection.close()
+    latest_timestamp = latest_row[0] if latest_row else None
+    latest_bar_ist = (
+        datetime.fromtimestamp(latest_timestamp, timezone.utc)
+        .astimezone(_INDIA_ZONE)
+        .isoformat()
+        if latest_timestamp
+        else None
+    )
+    cache_metadata = {
+        "cached_stocks": 0,
+        "cached_bars": 0,
+        "new_bars": 0,
+        "updated_stocks": 0,
+        "workers": 0,
+        "latest_bar_ist": latest_bar_ist,
+        "source_timezone": "Asia/Kolkata",
+    }
+    if not snapshot.empty:
+        snapshot_counts = {
+            "cached_stocks": int(len(snapshot)),
+            "cached_bars": 0,
+            "new_bars": 0,
+            "updated_stocks": 0,
+            "workers": 0,
+            "latest_bar_ist": latest_bar_ist,
+            "source_timezone": "Asia/Kolkata",
+        }
+        rows = [
+            [
+                _py(row.symbol),
+                _py(row.name),
+                _py(row.sector),
+                _py(row.price),
+                _py(row.adx),
+                _py(row.rvol),
+                _py(row.macd),
+                _py(row.stoch_rsi),
+            ]
+            for row in snapshot.itertuples(index=False)
+        ]
+        refreshed_at = str(snapshot["refreshed_at"].iloc[0]) if "refreshed_at" in snapshot else datetime.now(timezone.utc).isoformat()
+        return {
+            "market": "nifty200",
+            "label": "Intraday — NIFTY 200",
+            "currency": "INR",
+            "interval": interval,
+            "refreshed_at": refreshed_at,
+            "n": len(rows),
+            "cache": snapshot_counts,
+            "columns": _INTRADAY_COLUMNS,
+            "rows": rows,
+        }
+
+    rows = []
+    cached_stocks = 0
+    cached_bars = 0
+    bars_by_symbol: dict[str, pd.DataFrame] = {}
+    if _INTRADAY_CACHE_DB.exists():
+        symbols = [record["symbol"].upper() for record in records]
+        placeholders = ",".join("?" for _ in symbols)
+        connection = sqlite3.connect(_INTRADAY_CACHE_DB, timeout=30)
+        try:
+            cached = pd.read_sql_query(
+                f"""
+                WITH ranked AS (
+                    SELECT symbol, timestamp, open, high, low, close, volume,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY symbol
+                               ORDER BY timestamp DESC
+                           ) AS row_number
+                    FROM minute_bars
+                    WHERE symbol IN ({placeholders})
+                )
+                SELECT symbol, timestamp, open, high, low, close, volume
+                FROM ranked
+                WHERE row_number <= 300
+                ORDER BY symbol, timestamp
+                """,
+                connection,
+                params=symbols,
+            )
+        finally:
+            connection.close()
+        if not cached.empty:
+            cached["timestamp"] = pd.to_datetime(cached.pop("timestamp"), unit="s", utc=True)
+            cached = cached.rename(columns={
+                "open": "Open", "high": "High", "low": "Low",
+                "close": "Close", "volume": "Volume",
+            })
+            for symbol, group in cached.groupby("symbol", sort=False):
+                frame = group.set_index("timestamp")[["Open", "High", "Low", "Close", "Volume"]]
+                bars_by_symbol[str(symbol).upper()] = frame
+
+    for record in records:
+        bars = bars_by_symbol.get(record["symbol"].upper())
+        if bars is not None:
+            cached_stocks += 1
+            cached_bars += len(bars)
+            bars = _resample_intraday_bars(bars, interval)
+        try:
+            if bars is None or bars.empty:
+                raise KeyError("no cached bars")
+            indicators = _intraday_indicators(bars)
+            price = bars["Close"].iloc[-1]
+        except (KeyError, ValueError):
+            indicators = {
+                "adx": None, "rvol": None, "macd": None, "stoch_rsi": None,
+            }
+            price = None
+
+        values = {
+            "symbol": record["symbol"],
+            "name": record.get("name", ""),
+            "sector": record.get("sector", ""),
+            "price": price,
+            **indicators,
+        }
+        rows.append([_py(values[column["key"]]) for column in _INTRADAY_COLUMNS])
+
+    return {
+        "market": "nifty200",
+        "label": "Intraday — NIFTY 200",
+        "currency": "INR",
+        "interval": interval,
+        "refreshed_at": datetime.now(timezone.utc).isoformat(),
+        "n": len(rows),
+        "cache": {
+            "cached_stocks": cached_stocks,
+            "cached_bars": cached_bars,
+            "new_bars": 0,
+            "updated_stocks": 0,
+            "workers": 0,
+        },
+        "columns": _INTRADAY_COLUMNS,
+        "rows": rows,
+    }
+
+
+def _run_intraday_job(job_id: str, interval: str, workers: int) -> None:
+    try:
+        result = _build_intraday_response(
+            interval, workers,
+            progress=lambda done, total: _update_job(
+                job_id, progress=min(99, int(done * 100 / total)),
+            ),
+        )
+        cache = result["cache"]
+        log = (
+            "Intraday - NIFTY 200 cached (" +
+            f"{cache['cached_stocks']} stocks, {cache['new_bars']} new 1-minute bars, " +
+            f"{cache['workers']} workers)."
+        )
+        _update_job(
+            job_id, status="completed", ok=True, progress=100,
+            log=log, data=result,
+        )
+    except Exception as exc:
+        message = f"Yahoo Finance intraday fetch failed: {type(exc).__name__}: {exc}"
+        _update_job(
+            job_id, status="failed", ok=False, error=message,
+        )
+
+
+@app.post("/api/intraday/nifty200/jobs")
+def start_intraday_nifty200_job(interval: str = "1m", workers: int | None = None):
+    """Start an intraday refresh and return a job ID for progress polling."""
+    if interval not in _INTRADAY_INTERVALS:
+        return JSONResponse(
+            {"error": "interval must be one of 1m, 2m, or 5m"}, status_code=400
+        )
+    worker_count = _intraday_default_workers() if workers is None else workers
+    if not 1 <= worker_count <= _intraday_max_workers():
+        return JSONResponse(
+            {"error": f"workers must be between 1 and {_intraday_max_workers()}"},
+            status_code=400,
+        )
+    return _start_progress_job(_run_intraday_job, interval, worker_count)
+
+
+@app.post("/api/intraday/nifty200")
+def intraday_nifty200(interval: str = "5m", workers: int | None = None):
+    """Refresh and cache NIFTY 200 1-minute bars, then return table indicators."""
+    if interval not in _INTRADAY_INTERVALS:
+        return JSONResponse(
+            {"error": "interval must be one of 1m, 2m, or 5m"}, status_code=400
+        )
+    worker_count = _intraday_default_workers() if workers is None else workers
+    if not 1 <= worker_count <= _intraday_max_workers():
+        return JSONResponse(
+            {"error": f"workers must be between 1 and {_intraday_max_workers()}"},
+            status_code=400,
+        )
+    try:
+        return _build_intraday_response(interval, worker_count)
+    except Exception as exc:
+        return JSONResponse(
+            {"error": f"Yahoo Finance intraday fetch failed: {type(exc).__name__}: {exc}"},
+            status_code=502,
+        )
+
+
+@app.get("/api/intraday/nifty200/cache")
+def intraday_nifty200_cache(interval: str = "1m"):
+    if interval not in _INTRADAY_INTERVALS:
+        return JSONResponse(
+            {"error": "interval must be one of 1m, 2m, or 5m"}, status_code=400
+        )
+    try:
+        return _build_cached_intraday_response(interval)
+    except Exception as exc:
+        return JSONResponse(
+            {"error": f"SQLite intraday cache read failed: {type(exc).__name__}: {exc}"},
+            status_code=500,
+        )
+
+
 # ---- chart data -----------------------------------------------------------
-# Resample rule per interval. Daily bars are the only thing cached, so
-# anything coarser is aggregated from them; intraday is not available.
+# Resample rule per interval. Anything coarser than daily is aggregated from
+# the daily cache; NIFTY 200 intraday bars are fetched separately from Yahoo.
 _RESAMPLE = {"1D": None, "1W": "W-FRI", "1M": "ME"}
 
 
-def _series(index, values, nd=2):
+def _chart_time(timestamp, intraday: bool):
+    if not intraday:
+        return pd.Timestamp(timestamp).strftime("%Y-%m-%d")
+    t = pd.Timestamp(timestamp)
+    if t.tzinfo is None:
+        t = t.tz_localize("Asia/Kolkata")
+    return int(t.timestamp())
+
+
+def _series(index, values, nd=2, intraday: bool = False):
     """[(date, value)] -> [{time, value}] with NaN dropped (Lightweight Charts
     rejects nulls, so gaps are simply omitted)."""
     out = []
     for t, v in zip(index, values):
         if v is None or pd.isna(v):
             continue
-        out.append({"time": t.strftime("%Y-%m-%d"), "value": round(float(v), nd)})
+        out.append({
+            "time": _chart_time(t, intraday),
+            "value": round(float(v), nd),
+        })
     return out
 
 
-@app.get("/api/prices/{market}/{symbol}")
-def prices(market: str, symbol: str, interval: str = "1D"):
-    """OHLCV + indicator series for one ticker, for the chart modal.
-
-    `interval` is 1D (raw daily bars), 1W or 1M (aggregated from daily).
-    Indicators are computed on the *displayed* series so the overlays line up
-    with the candles.
-    """
-    if market not in MARKETS:
-        return JSONResponse({"error": f"unknown market '{market}'"}, status_code=404)
-    cfg = MARKETS[market]
-    p = cfg["prices"] / f"{symbol}.parquet"
-    if not p.exists():
-        return JSONResponse(
-            {"error": f"no price data for {symbol}"}, status_code=404)
-
-    df = pd.read_parquet(p)
-    df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
+def _chart_payload(market: str, symbol: str, currency: str, interval: str,
+                   df: pd.DataFrame, intraday: bool = False) -> dict | JSONResponse:
+    df.index = pd.to_datetime(df.index)
+    if not intraday:
+        df.index = df.index.tz_localize(None).normalize()
     df = df.sort_index()
-
     # Yahoo writes a placeholder row for the session that is still trading:
     # Volume is filled in but Open/High/Low/Close are NaN. Those NaNs cannot be
     # JSON-encoded (Starlette's JSONResponse uses allow_nan=False), so one such
@@ -295,13 +1307,16 @@ def prices(market: str, symbol: str, interval: str = "1D"):
     # bar without a complete OHLC set and de-duplicate the index.
     df = df.dropna(subset=["Open", "High", "Low", "Close"])
     df = df[~df.index.duplicated(keep="last")]
-    if "Volume" in df.columns:
+    has_volume = "Volume" in df.columns
+    if has_volume:
         df["Volume"] = df["Volume"].fillna(0)
+    elif intraday:
+        df["Volume"] = 0
     if df.empty:
         return JSONResponse(
             {"error": f"no usable price data for {symbol}"}, status_code=404)
 
-    rule = _RESAMPLE.get(interval.upper())
+    rule = None if intraday else _RESAMPLE.get(interval.upper())
     if rule:
         df = df.resample(rule).agg({
             "Open": "first", "High": "max", "Low": "min",
@@ -315,17 +1330,18 @@ def prices(market: str, symbol: str, interval: str = "1D"):
             {"error": f"no usable price data for {symbol}"}, status_code=404)
 
     close = df["Close"]
-    vol = df["Volume"].fillna(0) if "Volume" in df.columns else None
+    vol = df["Volume"].fillna(0) if has_volume or intraday else None
     candles = [{
-        "time": t.strftime("%Y-%m-%d"),
+        "time": _chart_time(t, intraday),
         "open": round(float(o), 2), "high": round(float(h), 2),
         "low": round(float(l), 2), "close": round(float(c), 2),
     } for t, o, h, l, c in zip(df.index, df["Open"], df["High"],
                                df["Low"], df["Close"])]
     volume = [] if vol is None else [
-        {"time": t.strftime("%Y-%m-%d"), "value": int(v),
+        {"time": _chart_time(t, intraday), "value": int(v),
          "color": "#26a69a80" if c >= o else "#ef535080"}
-        for t, o, c, v in zip(df.index, df["Open"], df["Close"], vol)]
+        for t, o, c, v in zip(df.index, df["Open"], df["Close"], vol)
+    ]
 
     # Indicators on the displayed series (same length as the candles).
     sma20 = close.rolling(20).mean()
@@ -347,19 +1363,54 @@ def prices(market: str, symbol: str, interval: str = "1D"):
     return {
         "market": market,
         "symbol": symbol,
-        "currency": cfg["currency"],
+        "currency": currency,
         "interval": interval.upper(),
         "bars": len(candles),
         "candles": candles,
         "volume": volume,
-        "sma20": _series(df.index, sma20),
-        "sma50": _series(df.index, sma50),
-        "sma200": _series(df.index, sma200),
-        "rsi14": _series(df.index, rsi14, 1),
-        "macd": _series(df.index, macd_line, 4),
-        "macdSignal": _series(df.index, macd_sig, 4),
-        "macdHist": _series(df.index, macd_hist, 4),
+        "sma20": _series(df.index, sma20, intraday=intraday),
+        "sma50": _series(df.index, sma50, intraday=intraday),
+        "sma200": _series(df.index, sma200, intraday=intraday),
+        "rsi14": _series(df.index, rsi14, 1, intraday),
+        "macd": _series(df.index, macd_line, 4, intraday),
+        "macdSignal": _series(df.index, macd_sig, 4, intraday),
+        "macdHist": _series(df.index, macd_hist, 4, intraday),
     }
+
+
+@app.get("/api/prices/{market}/{symbol}")
+def prices(market: str, symbol: str, interval: str = "1D"):
+    """OHLCV and indicators for a ticker's chart interval."""
+    if market == "nifty200":
+        interval = str(interval).strip().lower()
+        if interval not in _INTRADAY_INTERVALS:
+            return JSONResponse(
+                {"error": "NIFTY 200 chart interval must be 1m, 2m, or 5m"},
+                status_code=400,
+            )
+        try:
+            df = _intraday_bars(symbol, interval)
+        except Exception as exc:
+            return JSONResponse(
+                {"error": f"Yahoo Finance intraday fetch failed: {type(exc).__name__}: {exc}"},
+                status_code=502,
+            )
+        if df is None:
+            return JSONResponse(
+                {"error": f"no intraday price data for NIFTY 200 ticker {symbol}"},
+                status_code=404,
+            )
+        return _chart_payload("nifty200", symbol, "INR", interval, df, intraday=True)
+
+    if market not in MARKETS:
+        return JSONResponse({"error": f"unknown market '{market}'"}, status_code=404)
+    cfg = MARKETS[market]
+    p = cfg["prices"] / f"{symbol}.parquet"
+    if not p.exists():
+        return JSONResponse(
+            {"error": f"no price data for {symbol}"}, status_code=404)
+    return _chart_payload(
+        market, symbol, cfg["currency"], interval, pd.read_parquet(p))
 
 
 # ---- strategies / indicators ----------------------------------------------
@@ -370,6 +1421,10 @@ def prices(market: str, symbol: str, interval: str = "1D"):
 
 def _load_bars(market: str, symbol: str, interval: str) -> pd.DataFrame | None:
     """The same OHLC frame the chart shows, so overlays line up with candles."""
+    if market == "nifty200":
+        if interval not in _INTRADAY_INTERVALS:
+            return None
+        return _intraday_bars(symbol, interval)
     if market not in MARKETS:
         return None
     p = MARKETS[market]["prices"] / f"{symbol}.parquet"
@@ -408,7 +1463,7 @@ def apply_strategy(indicator_id: str, market: str, symbol: str,
     `params` is an optional JSON object overriding the indicator's defaults,
     e.g. `?params={"swingLength":20}`.
     """
-    if market not in MARKETS:
+    if market not in MARKETS and market != "nifty200":
         return JSONResponse({"error": f"unknown market '{market}'"}, status_code=404)
 
     df = _load_bars(market, symbol, interval)

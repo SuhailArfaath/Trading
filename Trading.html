@@ -319,6 +319,11 @@
       0 0 14px 3px color-mix(in oklab, var(--color-glow) 60%, transparent),
       inset 0 0 12px color-mix(in oklab, var(--color-glow) 25%, transparent);
   }
+  @media (max-width: 1400px) {
+    .app-header { height: auto; min-height: 72px; flex-wrap: wrap; gap: 4px 12px; }
+    .app-header-tabs { width: 100%; height: auto; flex: none; }
+    .app-header-controls { width: 100%; flex: none; justify-content: flex-start; }
+  }
 
   /* ---- theme toggle button --------------------------------------------- */
   /* Inverted against the current theme: light chip on the dark UI, dark chip
@@ -1325,7 +1330,15 @@ function ColumnSelector({ columns, prefs, onChange, onReset }) {
 // dropdown adds any of TA-Lib's 150+ functions as an overlay or a pane.
 const CHART_PERIODS = ['1M', '3M', '6M', '1Y', '5Y', 'MAX'];
 const CHART_INTERVALS = ['1D', '1W', '1M'];
+const CHART_INTRADAY_INTERVALS = ['5m', '2m', '1m'];
 const PERIOD_BARS = { '1M': 22, '3M': 66, '6M': 132, '1Y': 252, '5Y': 1260, MAX: null };
+// Intraday API timestamps are Unix seconds; show NIFTY 200 labels in exchange time.
+const INTRADAY_TICK_FORMATTER = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Kolkata',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
 
 // ---- TA-Lib indicator catalogue -------------------------------------------
 // Every function exported by talib-web (161 of them), grouped exactly as the
@@ -2449,7 +2462,9 @@ function condText(c) {
 }
 
 function ChartModal({ symbol, market, currency, dark, active, setActive,
+                      initialInterval, live, liveRefreshVersion,
                       onClose, onSymbolChange }) {
+  const intraday = market === 'nifty200';
   const boxRef = useRef(null);
   const chartRef = useRef(null);
   const menuRef = useRef(null);
@@ -2461,7 +2476,15 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(true);
   const [period, setPeriod] = useState('1Y');
-  const [interval, setInterval] = useState('1D');
+  const [interval, setInterval] = useState(intraday ? (initialInterval || '5m') : '1D');
+
+  useEffect(() => {
+    setInterval(intraday
+      ? (['1m', '2m', '5m'].includes(String(initialInterval).toLowerCase())
+          ? String(initialInterval).toLowerCase()
+          : '1m')
+      : '1D');
+  }, [market, intraday, initialInterval]);
   // Applied indicators: [{ key, id, params }]. `key` is unique per instance so
   // the same function can be added twice with different periods (EMA 5 and
   // EMA 20 side by side). `params` overrides the catalogue defaults.
@@ -2527,9 +2550,10 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
   // slider spans from these, so the handles bracket the visible data.
   const visibleCandles = useMemo(() => {
     if (!data || !data.candles) return [];
+    if (intraday) return data.candles;
     const n = PERIOD_BARS[period];
     return n == null ? data.candles : data.candles.slice(-n);
-  }, [data, period]);
+  }, [data, period, intraday]);
 
   // Persist on every change so a reload keeps the user's models.
   useEffect(() => { saveModels(models); }, [models]);
@@ -2755,19 +2779,29 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
   // ---- fetch the OHLCV series for whichever ticker the header shows
   useEffect(() => {
     let dead = false;
-    setLoading(true);
-    setError(null);
-    fetch('/api/prices/' + market + '/' + encodeURIComponent(sym) + '?interval=' + interval)
-      .then(async r => ({ ok: r.ok, b: await readJson(r) }))
-      .then(({ ok, b }) => {
-        if (dead) return;
-        if (!ok || b.error) { setError(b.error || 'Failed to load prices'); setData(null); }
-        else setData(b);
-      })
-      .catch(e => { if (!dead) setError(String(e.message || e)); })
-      .finally(() => { if (!dead) setLoading(false); });
-    return () => { dead = true; };
-  }, [sym, market, interval]);
+    const load = (showLoading) => {
+      if (showLoading) setLoading(true);
+      setError(null);
+      const requestInterval = intraday
+        ? (['1m', '2m', '5m'].includes(String(interval).toLowerCase())
+            ? String(interval).toLowerCase()
+            : '1m')
+        : interval;
+      fetch('/api/prices/' + market + '/' + encodeURIComponent(sym) + '?interval=' + requestInterval)
+        .then(async r => ({ ok: r.ok, b: await readJson(r) }))
+        .then(({ ok, b }) => {
+          if (dead) return;
+          if (!ok || b.error) { setError(b.error || 'Failed to load prices'); setData(null); }
+          else setData(b);
+        })
+        .catch(e => { if (!dead) setError(String(e.message || e)); })
+        .finally(() => { if (!dead) setLoading(false); });
+    };
+    load(true);
+    return () => {
+      dead = true;
+    };
+  }, [sym, market, interval, intraday, live, liveRefreshVersion]);
 
   // ---- search universe: the market's scan rows, reduced to what the picker
   // needs. Fetched once per market so typing stays instant and offline.
@@ -2840,7 +2874,20 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
       },
       grid: { vertLines: { color: line }, horzLines: { color: line } },
       rightPriceScale: { borderColor: paneLine },
-      timeScale: { borderColor: paneLine, rightOffset: 4, barSpacing: 6 },
+      timeScale: {
+        borderColor: paneLine,
+        rightOffset: 4,
+        barSpacing: 6,
+        ...(intraday ? {
+          timeVisible: true,
+          secondsVisible: false,
+          tickMarkFormatter: (time) => (
+            typeof time === 'number' && Number.isFinite(time)
+              ? INTRADAY_TICK_FORMATTER.format(new Date(time * 1000))
+              : ''
+          ),
+        } : {}),
+      },
       crosshair: { mode: LC.CrosshairMode.Normal },
       localization: { priceFormatter: (p) => p.toFixed(2) },
     });
@@ -2850,7 +2897,7 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
     // colours the canvas actually received.
     window.__CHART_DEBUG = chart;
 
-    const n = PERIOD_BARS[period];
+    const n = intraday ? null : PERIOD_BARS[period];
     const tail = (arr) => (n == null ? arr : arr.slice(-n));
     const candles = tail(data.candles);
     if (!candles.length) return;
@@ -3076,10 +3123,14 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
         }, (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%') : null,
         data ? h('span', { className: 'text-[11px] text-muted' },
           data.bars + ' bars') : null),
-      h('div', { className: 'ml-auto flex items-center gap-1' },
-        CHART_PERIODS.map(p => pill(p, period === p, () => setPeriod(p)))),
-      h('div', { className: 'flex items-center gap-1 border-l border-border/40 pl-2' },
-        CHART_INTERVALS.map(iv => pill(iv, interval === iv, () => setInterval(iv)))),
+      h('div', {
+        className: 'ml-auto flex min-w-0 flex-wrap items-center justify-end gap-3',
+      },
+        !intraday ? h('div', { className: 'flex items-center gap-1' },
+          CHART_PERIODS.map(p => pill(p, period === p, () => setPeriod(p)))) : null,
+        h('div', { className: 'flex items-center gap-1 border-l border-border/40 pl-2' },
+          (intraday ? CHART_INTRADAY_INTERVALS : CHART_INTERVALS)
+            .map(iv => pill(iv, interval === iv, () => setInterval(iv)))),
       // ---- indicator picker
       h('div', { className: 'relative border-l border-border/40 pl-2' },
         h('button', {
@@ -3408,7 +3459,7 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
         onClick: () => { setActive([]); setMenuOpen(false); },
         title: 'Remove all indicators',
         disabled: active.length === 0,
-        className: 'ml-2 rounded-[6px] border-2 border-[#e57373] bg-[#ffcdd2] px-2 py-0.5 ' +
+        className: 'rounded-[6px] border-2 border-[#e57373] bg-[#ffcdd2] px-2 py-0.5 ' +
                    'text-[11px] font-bold text-[#7f1d1d] transition-colors ' +
                    'hover:bg-[#ef9a9a] hover:border-[#d32f2f] ' +
                    'disabled:cursor-not-allowed disabled:opacity-40 ' +
@@ -3416,9 +3467,9 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
       }, 'Reset'),
       h('button', {
         onClick: onClose, title: 'Close (Esc)',
-        className: 'ml-2 rounded-[6px] border-2 border-border px-2 py-0.5 text-[12px] ' +
+        className: 'rounded-[6px] border-2 border-border px-2 py-0.5 text-[12px] ' +
                    'font-bold text-ink transition-colors hover:bg-[#ef4444] hover:text-white',
-      }, '✕')),
+      }, '✕'))),
     // ---- chart: padded on all sides so the bordered frame is visible
     h('div', { className: 'relative min-h-0 flex-1 p-3' },
       h('div', {
@@ -3492,21 +3543,20 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
 }
 
 /* ============================================================== data load */
-// "Data Load" dropdown: sky-blue button that opens a menu with two actions.
+// "Data Load" dropdown: sky-blue button with index refresh and three data loads.
 //   Refresh Market Index list -> POST /api/refresh-index
 //                                (`pixi run refresh_market_index_list`)
-//   Incremental Load          -> POST /api/update-data
-//                                (`pixi run update-data`)
-// Incremental Load is rate-limited: a run that finished less than this long ago
-// blocks the next one, so a double-click (or an impatient re-click) cannot kick
-// off a second full Yahoo sweep.
-const INCREMENTAL_COOLDOWN_MS = 10 * 60 * 1000;
-
-function DataLoad({ markets }) {
+//   S&P 500 / NIFTY 500        -> daily jobs with per-market progress
+//   Intraday NIFTY 200         -> intraday job with progress
+// Daily market updates are rate-limited; intraday-only updates can run on demand.
+function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
+                    intradayWorkersReady }) {
   const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(null);       // 'index' | 'incremental' | null
+  const [busy, setBusy] = useState(null);       // 'index' | market key | null
+  const [progress, setProgress] = useState(null);
   const [result, setResult] = useState(null);   // { ok, log } | { ok:false, error }
   const [lastUpdated, setLastUpdated] = useState(null);   // ISO string | null
+  const [marketStatuses, setMarketStatuses] = useState({});
   // Ticks while the menu is open so the cooldown countdown updates and the
   // button re-enables on its own without a reload.
   const [now, setNow] = useState(() => Date.now());
@@ -3518,38 +3568,48 @@ function DataLoad({ markets }) {
       const r = await fetch('/api/last-updated');
       const b = await readJson(r);
       setLastUpdated(b.last_updated || null);
-    } catch { setLastUpdated(null); }
+      setMarketStatuses(b.markets && typeof b.markets === 'object' ? b.markets : {});
+    } catch { setLastUpdated(null); setMarketStatuses({}); }
   };
 
   useEffect(() => { loadLastUpdated(); }, []);
   // Refresh the stamp whenever the menu is opened.
   useEffect(() => { if (open) loadLastUpdated(); }, [open]);
 
-  // Tick once a second while the menu is open, but only while a cooldown is
-  // actually running — no point re-rendering forever.
-  const cooldownLeftMs = useMemo(() => {
-    if (!lastUpdated) return 0;
-    const t = new Date(lastUpdated).getTime();
-    if (!Number.isFinite(t)) return 0;
-    return Math.max(0, t + INCREMENTAL_COOLDOWN_MS - now);
-  }, [lastUpdated, now]);
-
   useEffect(() => {
-    if (!open || cooldownLeftMs <= 0) return;
+    if (!open) return;
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [open, cooldownLeftMs > 0]);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const id = setInterval(loadLastUpdated, 30 * 1000);
+    return () => clearInterval(id);
+  }, [open]);
 
   // Re-sync the clock whenever the menu opens or the stamp changes.
   useEffect(() => { setNow(Date.now()); }, [open, lastUpdated]);
 
-  const cooldownActive = cooldownLeftMs > 0;
-  const cooldownText = (() => {
-    const s = Math.ceil(cooldownLeftMs / 1000);
-    const m = Math.floor(s / 60);
-    const r = s % 60;
-    return m > 0 ? m + 'm ' + String(r).padStart(2, '0') + 's' : r + 's';
-  })();
+  const marketCountdown = (market) => {
+    const status = marketStatuses[market];
+    if (!status) return { enabled: true, text: '' };
+    const close = new Date(status.next_close).getTime();
+    const remaining = Math.max(0, Number.isFinite(close) ? close - now : 0);
+    if (status.enabled || remaining <= 0) return { enabled: true, text: '' };
+    const totalSeconds = Math.ceil(remaining / 1000);
+    const days = Math.floor(totalSeconds / 86400);
+    const hours = Math.floor((totalSeconds % 86400) / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+    const text = [
+      days ? days + 'd' : null,
+      hours ? String(hours).padStart(2, '0') + 'h' : null,
+      String(minutes).padStart(2, '0') + 'm',
+      String(seconds).padStart(2, '0') + 's',
+    ].filter(Boolean).join(' ');
+    return { enabled: false, text };
+  };
 
   // Close on outside click / Escape.
   useEffect(() => {
@@ -3584,19 +3644,133 @@ function DataLoad({ markets }) {
 
   const runRefresh = () => run('index', '/api/refresh-index', 'Index list refreshed.');
 
-  // The disabled attribute is the UI guard; this is the real one, so a stale
-  // render or a programmatic click cannot start a second run inside the window.
-  const runIncremental = () => {
+  const pollProgressJob = async (url, onProgress) => {
+    const response = await fetch(url, { method: 'POST' });
+    const started = await readJson(response);
+    if (!response.ok || !started.ok || !started.job_id) {
+      throw new Error(started.error || started.log || ('HTTP ' + response.status));
+    }
+
+    let job;
+    do {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      const status = await fetch(
+        '/api/update-data/jobs/' + encodeURIComponent(started.job_id));
+      job = await readJson(status);
+      if (!status.ok) {
+        throw new Error(job.error || job.log || ('HTTP ' + status.status));
+      }
+      if (!Number.isFinite(Number(job.progress))) {
+        throw new Error('The update progress response was invalid.');
+      }
+      onProgress(Math.max(0, Math.min(100, Number(job.progress))));
+      if (job.status !== 'running' &&
+          job.status !== 'completed' && job.status !== 'failed') {
+        throw new Error('The update returned an unknown status.');
+      }
+    } while (job.status === 'running');
+    if (!job.ok) throw new Error(job.error || job.log || 'Incremental load failed.');
+    return job;
+  };
+
+  const runDailyIncremental = async (market) => {
     if (busy) return;
-    if (cooldownActive) {
-      setResult({ ok: false, error: 'Already refreshed ' + fmtStamp(lastUpdated) +
-                                    ' — try again in ' + cooldownText + '.' });
+    const countdown = marketCountdown(market);
+    if (!countdown.enabled) {
+      setResult({ ok: false, error: 'This daily candle is already current. Next update in ' +
+                                    countdown.text + '.' });
       return;
     }
-    const market = markets.us === markets.india
-      ? ''
-      : '?market=' + (markets.us ? 'us' : 'india');
-    run('incremental', '/api/update-data' + market, 'Incremental load finished.');
+    if (!intradayWorkersReady) {
+      setResult({ ok: false, error: 'Worker settings are still loading. Try again shortly.' });
+      return;
+    }
+    const params = new URLSearchParams({
+      market: market,
+      scan_workers: String(intradayWorkers),
+      download_workers: String(intradayWorkers),
+    });
+    setBusy(market);
+    setProgress(0);
+    setResult(null);
+    try {
+      const job = await pollProgressJob(
+        '/api/update-data/jobs?' + params.toString(), setProgress);
+      setResult({ ok: true, log: job.log || 'Market data updated.' });
+    } catch (e) {
+      setResult({ ok: false, error: String(e.message || e) });
+    } finally {
+      setBusy(null);
+      setProgress(null);
+      loadLastUpdated();
+    }
+  };
+
+  const runIntradayIncremental = async () => {
+    if (busy) return;
+    if (!intradayWorkersReady) {
+      setResult({ ok: false, error: 'Worker settings are still loading. Try again shortly.' });
+      return;
+    }
+    setBusy('intraday');
+    setProgress(0);
+    setResult(null);
+    onIntradayError(null);
+    const params = new URLSearchParams({
+      interval: '1m',
+      workers: String(intradayWorkers),
+    });
+    try {
+      const job = await pollProgressJob(
+        '/api/intraday/nifty200/jobs?' + params.toString(), setProgress);
+      if (!job.data) throw new Error('The intraday update returned no market data.');
+      onIntradayData(job.data);
+      setResult({ ok: true, log: job.log || 'Intraday NIFTY 200 data updated.' });
+    } catch (e) {
+      const message = String(e.message || e);
+      setResult({ ok: false, error: message });
+      onIntradayError(message);
+    } finally {
+      setBusy(null);
+      setProgress(null);
+    }
+  };
+
+  const incrementalButton = (kind, label, onClick, daily) => {
+    const active = busy === kind;
+    const market = kind === 'us' ? 'us' : kind === 'india' ? 'india' : null;
+    const countdown = market ? marketCountdown(market) : { enabled: true, text: '' };
+    const disabledByCooldown = daily && !!market && !countdown.enabled;
+    const value = progress || 0;
+    return h('button', {
+      onClick,
+      disabled: !!busy || disabledByCooldown || !intradayWorkersReady,
+      role: active ? 'progressbar' : undefined,
+      'aria-valuemin': active ? 0 : undefined,
+      'aria-valuemax': active ? 100 : undefined,
+      'aria-valuenow': active ? value : undefined,
+      title: disabledByCooldown
+        ? 'Daily candle is current — next update in ' + countdown.text
+        : active ? label + ': ' + value + '%'
+        : label + ' only, using ' + intradayWorkers + ' worker(s)',
+      className: 'relative flex w-full items-center justify-center overflow-hidden rounded-[8px] ' +
+                 'border-2 border-border px-3 py-2 text-[14px] font-semibold text-white ' +
+                 'transition-colors ' +
+                 (disabledByCooldown
+                   ? 'cursor-not-allowed bg-[#2563eb]/40 text-white/60'
+                   : 'bg-[#2563eb] hover:bg-[#3b82f6]') +
+                 (busy ? ' cursor-wait opacity-60' : ''),
+    },
+      active ? h('span', {
+        className: 'absolute inset-y-0 left-0 bg-accent transition-[width] duration-300 ease-linear',
+        style: { width: value + '%' },
+        'aria-hidden': 'true',
+      }) : null,
+      h('span', {
+        className: 'relative z-[1] min-w-0',
+        style: active ? { textShadow: '0 1px 2px rgba(0,0,0,.8)' } : undefined,
+      }, active ? label + ' · ' + value + '%'
+        : disabledByCooldown ? label + ' · Next in ' + countdown.text : label));
   };
 
   // "2026-11-01T17:26:00" -> "01 Nov 2026, 17:26"
@@ -3622,7 +3796,8 @@ function DataLoad({ markets }) {
       'Data Load',
       h('span', { className: 'text-[9px]' }, open ? '▲' : '▼')),
     open ? h('div', {
-      className: 'absolute right-0 top-full z-[200] mt-1 w-[300px] overflow-hidden rounded-[10px] ' +
+      className: 'absolute right-0 top-full z-[200] mt-1 w-max max-w-[calc(100vw-24px)] ' +
+                 'overflow-hidden rounded-[10px] ' +
                  'border-2 border-border bg-surface shadow-[0_12px_32px_rgba(0,0,0,.45)]',
     },
       // ---- Last Updated (top of the menu) — label and value on one line
@@ -3641,27 +3816,20 @@ function DataLoad({ markets }) {
           onClick: runRefresh,
           disabled: !!busy,
           title: 'When clicked it will pull latest list of SNP500, NIFTY500. Because the list get updated there might be few companies which get added /removed',
-          className: 'rounded-[8px] border-2 border-border bg-accent px-3 py-2 text-[15px] ' +
+          className: 'w-full rounded-[8px] border-2 border-border bg-accent px-3 py-2 text-[15px] ' +
+                     'text-center ' +
                      'font-semibold text-on-accent transition-colors hover:bg-glow ' +
                      (busy ? 'cursor-wait opacity-60' : ''),
         }, busy === 'index' ? 'Refreshing…' : 'Refresh Market Index list'),
-        // ---- Incremental Load (blue) — blocked for 10 minutes after a run
-        h('button', {
-          onClick: runIncremental,
-          disabled: !!busy || cooldownActive,
-          title: cooldownActive
-            ? 'Already refreshed ' + fmtStamp(lastUpdated) +
-              ' — available again in ' + cooldownText
-            : 'When clicked it will check the last modified date and brings only incremental updates saving internet data bandwidth',
-          className: 'mt-1 rounded-[8px] border-2 border-border px-3 py-2 text-[15px] ' +
-                     'font-semibold transition-colors ' +
-                     (cooldownActive
-                       ? 'cursor-not-allowed bg-[#2563eb]/40 text-white/60'
-                       : 'bg-[#2563eb] text-white hover:bg-[#3b82f6]') +
-                     (busy ? ' cursor-wait opacity-60' : ''),
-        }, busy === 'incremental' ? 'Loading…'
-           : cooldownActive ? 'Incremental Load · ' + cooldownText
-           : 'Incremental Load')),
+        incrementalButton(
+          'us', 'S&P 500 — Incremental Load',
+          () => runDailyIncremental('us'), true),
+        incrementalButton(
+          'india', 'NIFTY 500 — Incremental Load',
+          () => runDailyIncremental('india'), true),
+        incrementalButton(
+          'intraday', 'Intraday — NIFTY 200 Incremental Load',
+          runIntradayIncremental, false)),
       result ? h('div', {
         className: 'max-h-[160px] overflow-auto border-t-2 border-border px-3 py-2 font-mono ' +
                    'text-[10px] leading-snug ' + (result.ok ? 'text-accent' : 'text-[#ef4444]'),
@@ -3671,12 +3839,15 @@ function DataLoad({ markets }) {
 /* ================================================================ header */
 function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
                   search, onSearch, dark, onToggleTheme,
-                  columns, prefs, onPrefsChange, onResetPrefs }) {
+                  columns, prefs, onPrefsChange, onResetPrefs,
+                  intradayLive, onIntradayLiveChange, intradayWorkers, intradayMaxWorkers,
+                  intradayCpuCount, onIntradayWorkersChange, intradayError,
+                  intradayWorkersReady, onIntradayData, onIntradayError }) {
   // Market tabs: sized to fill the header bar, with a bright glow on hover.
   // The glow colour is a token so it reads well on both themes.
+  const selectedMarketCount = Object.keys(markets).filter(key => markets[key]).length;
   const tab = (key, cls, label) => {
     const checked = markets[key];
-    const otherMarket = key === 'us' ? 'india' : 'us';
     return h('div', {
       key: key,
       className: 'market-tab flex items-center gap-2 whitespace-nowrap rounded-lg px-3 py-1.5 ' +
@@ -3686,9 +3857,9 @@ function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
       h('input', {
         type: 'checkbox',
         checked: checked,
-        disabled: checked && !markets[otherMarket],
+        disabled: checked && selectedMarketCount === 1,
         onChange: e => onMarketSelectionChange(key, e.target.checked),
-        'aria-label': 'Include ' + label + ' in incremental loads',
+        'aria-label': 'Enable ' + label + ' market tab',
         className: 'h-4 w-4 cursor-pointer accent-[#00cc44] disabled:cursor-not-allowed',
       }),
       h('button', {
@@ -3706,15 +3877,53 @@ function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
     // dropdowns it owns) above the chart modal, which is z-[300]. The modal
     // starts at top-[72px], so the bar itself never covers the chart — only
     // the dropdowns that hang below it do, which is the intent.
-    className: 'relative sticky top-0 z-[400] flex h-[72px] items-center gap-3 ' +
+    className: 'app-header relative sticky top-0 z-[400] flex h-[72px] items-center gap-3 ' +
                'border-b-2 border-border bg-surface/85 px-5 backdrop-blur-[12px]',
   },
     // ---- left: market tabs
-    h('div', { className: 'flex h-full min-w-0 flex-1 items-center gap-3 py-2' },
+    h('div', { className: 'app-header-tabs flex h-full min-w-0 flex-1 items-center gap-3 py-2' },
       tab('us', 'bg-[#1e3a5f]', 'USA — S&P 500'),
-      tab('india', 'bg-[#1a3d1a]', 'INDIA — NIFTY 500')),
+      tab('india', 'bg-[#1a3d1a]', 'INDIA — NIFTY 500'),
+      h('div', {
+        className: 'market-tab flex items-center gap-2 whitespace-nowrap rounded-lg ' +
+                   'bg-[#1a3d1a] px-3 py-1.5 transition-all duration-150 ' +
+                   (activeTab === 'nifty200' ? 'is-active' : ''),
+      },
+        h('input', {
+          type: 'checkbox',
+          checked: markets.intraday,
+          disabled: markets.intraday && selectedMarketCount === 1,
+          onChange: e => onMarketSelectionChange('intraday', e.target.checked),
+          'aria-label': 'Enable Intraday - NIFTY 200 market tab',
+          className: 'h-4 w-4 cursor-pointer accent-[#00cc44] disabled:cursor-not-allowed',
+        }),
+        h('button', {
+          type: 'button',
+          onClick: () => onTab('nifty200'),
+          disabled: !markets.intraday,
+          'aria-current': activeTab === 'nifty200' ? 'page' : undefined,
+          className: 'whitespace-nowrap text-[12px] font-bold text-white disabled:cursor-not-allowed',
+        }, 'Intraday - NIFTY 200'),
+        activeTab === 'nifty200' ? h('label', {
+          className: 'flex cursor-pointer items-center gap-1 border-l border-white/40 pl-2 ' +
+                     'text-[11px] font-semibold text-white',
+        },
+          h('input', {
+            type: 'checkbox',
+            checked: intradayLive,
+            onChange: e => onIntradayLiveChange(e.target.checked),
+            'aria-label': 'Live',
+            className: 'h-4 w-4 cursor-pointer accent-[#00cc44]',
+          }),
+          'Live') : null,
+        activeTab === 'nifty200' && intradayLive ? h('span', {
+          title: 'Live intraday updates are active',
+          'aria-label': 'Live recording',
+          className: 'h-3 w-3 shrink-0 rounded-full border border-white/50 bg-[#ef4444] ' +
+                     'shadow-[0_0_8px_rgba(239,68,68,.9)] animate-pulse',
+        }) : null)),
     // ---- right: search / theme / clear filters / column selector
-    h('div', { className: 'flex shrink-0 items-center justify-end gap-2 whitespace-nowrap' },
+    h('div', { className: 'app-header-controls flex shrink-0 items-center justify-end gap-2 whitespace-nowrap' },
       h('input', {
         type: 'text', value: search, onChange: e => onSearch(e.target.value),
         placeholder: 'Search ticker or name…',
@@ -3727,7 +3936,26 @@ function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
         className: 'theme-btn shrink-0 whitespace-nowrap rounded-[7px] border-2 border-border px-3 py-1.5 ' +
                    'text-[12px] font-semibold transition-colors',
       }, dark ? '☀ Light' : '☾ Dark'),
-      h(DataLoad, { markets }),
+      h('label', {
+        title: intradayCpuCount
+          ? 'Use the selected number of parallel workers for daily downloads, scan processing, and intraday 1-minute updates (' +
+            intradayCpuCount + ' logical CPUs available).'
+          : 'Loading the available logical CPU worker limit.',
+        className: 'flex h-[34px] shrink-0 items-center gap-1.5 rounded-[7px] border-2 border-border ' +
+                   'bg-[#fbbf24] px-2.5 text-[12px] font-semibold text-[#04140a]',
+      },
+        'Workers',
+        h('select', {
+          value: String(intradayWorkers),
+          onChange: e => onIntradayWorkersChange(Number(e.target.value)),
+          'aria-label': 'Parallel workers',
+          className: 'rounded-[5px] border border-[#04140a]/40 bg-white px-1.5 py-1 ' +
+                     'text-[11px] font-semibold text-[#04140a]',
+        }, Array.from({ length: intradayMaxWorkers }, (_, index) =>
+          h('option', { key: index + 1, value: String(index + 1) }, String(index + 1))))),
+      h(DataLoad, {
+        onIntradayData, onIntradayError, intradayWorkers, intradayWorkersReady,
+      }),
       h(ColumnSelector, {
         columns, prefs, onChange: onPrefsChange, onReset: onResetPrefs,
       }),
@@ -3744,7 +3972,15 @@ function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
 const PREFS_KEY = 'trading.tablePrefs.v1';
 const MARKET_SELECTION_KEY = 'trading.marketSelection.v1';
 const ACTIVE_INDICATORS_KEY = 'trading.activeIndicators.v1';
+const INTRADAY_WORKERS_KEY = 'trading.intradayWorkers.v1';
 const EMPTY_PREFS = { order: [], hidden: [] };
+
+function loadIntradayWorkers() {
+  try {
+    const saved = Number(localStorage.getItem(INTRADAY_WORKERS_KEY));
+    return Number.isInteger(saved) && saved > 0 ? saved : 8;
+  } catch { return 8; }
+}
 
 function loadActiveIndicators() {
   try {
@@ -3757,17 +3993,19 @@ function loadActiveIndicators() {
 }
 
 function loadMarketSelection() {
-  const fallback = { markets: { us: true, india: true }, activeTab: 'us' };
+  const fallback = { markets: { us: true, india: true, intraday: false }, activeTab: 'us' };
   try {
     const saved = JSON.parse(localStorage.getItem(MARKET_SELECTION_KEY) || 'null');
     if (!saved || typeof saved !== 'object' || !saved.markets) return fallback;
     const markets = {
       us: saved.markets.us === true,
       india: saved.markets.india === true,
+      intraday: saved.markets.intraday === true,
     };
-    if (!markets.us && !markets.india) return fallback;
-    const activeTab = markets[saved.activeTab] ? saved.activeTab
-      : markets.us ? 'us' : 'india';
+    if (!markets.us && !markets.india && !markets.intraday) return fallback;
+    const activeTab = saved.activeTab === 'nifty200' && markets.intraday ? 'nifty200'
+      : markets[saved.activeTab] ? saved.activeTab
+        : markets.us ? 'us' : markets.india ? 'india' : 'nifty200';
     return { markets, activeTab };
   } catch { return fallback; }
 }
@@ -3786,6 +4024,15 @@ function App() {
   const markets = marketSelection.markets;
   const [usData, setUsData] = useState(null);
   const [indiaData, setIndiaData] = useState(null);
+  const [nifty200Data, setNifty200Data] = useState(null);
+  const [intradayLive, setIntradayLive] = useState(false);
+  const [intradayWorkers, setIntradayWorkers] = useState(loadIntradayWorkers);
+  const [intradayMaxWorkers, setIntradayMaxWorkers] = useState(16);
+  const [intradayCpuCount, setIntradayCpuCount] = useState(null);
+  const [intradayWorkersReady, setIntradayWorkersReady] = useState(false);
+  const [intradayError, setIntradayError] = useState(null);
+  const [intradayRefreshVersion, setIntradayRefreshVersion] = useState(0);
+  const intradayRequestRef = useRef(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [search, setSearch] = useState('');
@@ -3816,13 +4063,43 @@ function App() {
     catch { /* quota / private mode */ }
   }, [activeIndicators]);
 
+  useEffect(() => {
+    try { localStorage.setItem(INTRADAY_WORKERS_KEY, String(intradayWorkers)); }
+    catch { /* quota / private mode */ }
+  }, [intradayWorkers]);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const response = await fetch('/api/intraday/nifty200/config');
+        const config = await readJson(response);
+        if (!response.ok) throw new Error(config.error || ('HTTP ' + response.status));
+        if (!Number.isInteger(config.max_workers) || config.max_workers < 1 ||
+            !Number.isInteger(config.cpu_count) || config.cpu_count < 1) {
+          throw new Error('The intraday worker configuration was invalid.');
+        }
+        if (!active) return;
+        setIntradayMaxWorkers(config.max_workers);
+        setIntradayCpuCount(config.cpu_count);
+        setIntradayWorkers(current => Math.min(current, config.max_workers));
+      } catch (e) {
+        if (active) setIntradayError(String(e.message || e));
+      } finally {
+        if (active) setIntradayWorkersReady(true);
+      }
+    })();
+    return () => { active = false; };
+  }, []);
+
   const updateMarketSelection = (market, checked) => setMarketSelection(current => {
     const nextMarkets = { ...current.markets, [market]: checked };
-    if (!nextMarkets.us && !nextMarkets.india) return current;
+    if (!nextMarkets.us && !nextMarkets.india && !nextMarkets.intraday) return current;
+    const activeMarket = current.activeTab === 'nifty200' ? 'intraday' : current.activeTab;
     return {
       markets: nextMarkets,
-      activeTab: nextMarkets[current.activeTab] ? current.activeTab
-        : nextMarkets.us ? 'us' : 'india',
+      activeTab: nextMarkets[activeMarket]
+        ? current.activeTab : nextMarkets.us ? 'us' : nextMarkets.india ? 'india' : 'nifty200',
     };
   });
 
@@ -3850,7 +4127,8 @@ function App() {
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
   }, [dark]);
 
-  const data = activeTab === 'us' ? usData : indiaData;
+  const data = activeTab === 'us' ? usData
+    : activeTab === 'nifty200' ? nifty200Data : indiaData;
   const colIdx = useMemo(() => {
     const m = {}; (data?.columns || []).forEach((c, i) => { m[c.key] = i; }); return m;
   }, [data]);
@@ -3871,6 +4149,40 @@ function App() {
     })();
   }, []);
 
+  const loadNifty200 = async () => {
+    if (intradayRequestRef.current) return;
+    intradayRequestRef.current = true;
+    setIntradayError(null);
+    try {
+      const cachedResponse = await fetch('/api/intraday/nifty200/cache?interval=1m');
+      const cachedBody = await readJson(cachedResponse);
+      if (!cachedResponse.ok) throw new Error(cachedBody.error || ('HTTP ' + cachedResponse.status));
+      setNifty200Data(cachedBody);
+
+      if (!intradayLive) return;
+      const response = await fetch(
+        '/api/intraday/nifty200?interval=1m' +
+          '&workers=' + encodeURIComponent(intradayWorkers),
+        { method: 'POST' });
+      const body = await readJson(response);
+      if (!response.ok) throw new Error(body.error || ('HTTP ' + response.status));
+      setNifty200Data(body);
+      setIntradayRefreshVersion(version => version + 1);
+    } catch (e) {
+      setIntradayError(String(e.message || e));
+    } finally {
+      intradayRequestRef.current = false;
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab !== 'nifty200' || !intradayWorkersReady) return;
+    loadNifty200();
+    if (!intradayLive) return;
+    const timer = setInterval(loadNifty200, 60 * 1000);
+    return () => clearInterval(timer);
+  }, [activeTab, intradayLive, intradayWorkers, intradayWorkersReady]);
+
   // Search filter only — Tabulator handles sorting itself (click a header).
   const filteredRows = useMemo(() => {
     const d = data; if (!d || !d.rows) return [];
@@ -3885,7 +4197,8 @@ function App() {
 
   // rows = the (sorted) array the grid renders. Its length is the row count
   const switchTab = (t) => {
-    if (!markets[t]) return;
+    const market = t === 'nifty200' ? 'intraday' : t;
+    if (!markets[market]) return;
     setMarketSelection(current => ({ ...current, activeTab: t }));
     setSearch('');
     setChartSymbol(null);
@@ -3913,6 +4226,12 @@ function App() {
         search, onSearch: setSearch, dark, onToggleTheme: () => setDark(d => !d),
         columns: data ? data.columns : [],
         prefs: tabPrefs, onPrefsChange: updateTabPrefs, onResetPrefs: resetTabPrefs,
+        intradayLive, onIntradayLiveChange: setIntradayLive,
+        intradayWorkers, intradayMaxWorkers, intradayCpuCount,
+        onIntradayWorkersChange: setIntradayWorkers,
+        intradayWorkersReady,
+        intradayError, onIntradayData: setNifty200Data,
+        onIntradayError: setIntradayError,
       }),
       loading ? h('div', { className: 'mx-5 mt-4 rounded-[10px] border-2 border-accent/40 bg-accent/[.06] p-3 font-mono text-[13px] text-accent' }, 'Loading…') : null,
       error ? h('div', { className: 'mx-5 mt-4 rounded-[10px] border-2 border-[#ef4444]/50 bg-[#ef4444]/[.06] p-3 font-mono text-[13px] text-[#ef4444]' }, error) : null,
@@ -3930,6 +4249,9 @@ function App() {
           currency: (data && data.currency) || '',
           active: activeIndicators,
           setActive: setActiveIndicators,
+          initialInterval: activeTab === 'nifty200' ? '1m' : '1D',
+          live: intradayLive,
+          liveRefreshVersion: intradayRefreshVersion,
           // The chart is a canvas, so it cannot inherit the CSS tokens. It has
           // to be rebuilt when the theme flips.
           dark,
