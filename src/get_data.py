@@ -9,17 +9,18 @@ It deletes the four cached index files and rebuilds them from upstream.
 `pixi run update-data` always bypasses Step 1 and reuses the cached files.
 
 Outputs (under data/):
-  tickers_us_detail.json     index membership (Wikipedia)
-  tickers_in_detail.json     index membership (NSE CSV)
+  tickers_us.json            index membership (Wikipedia)
+  tickers_in.json            index membership (NSE CSV)
   prices_us/<SYMBOL>.parquet, prices_in/<SYMBOL>.parquet  daily OHLCV
-  scan_table_us.parquet      flattened table the UI displays (USA)
-  scan_table_in.parquet      (India)
-  last_updated.json          {"last_updated": "<iso timestamp>"} for the run
+  table_us.parquet           flattened table the UI displays (USA)
+  table_in.parquet           (India)
+  last_updated.json          {"markets": {"us": "<iso>", "india": "<iso>"},
+                              "universe_refresh": {"index_us": "<iso>", ...}}
 
-Incremental by default: a normal run reads last_updated.json, asks Yahoo only
-for bars from that date onwards, and APPENDS them to the existing parquet.
-`--force` is the only mode that re-downloads the full 2000-onward history and
-overwrites every file.
+Incremental by default: a normal run reads each market's own stamp from
+last_updated.json, asks Yahoo only for bars from that date onwards, and
+APPENDS them to the existing parquet. `--force` is the only mode that
+re-downloads the full 2000-onward history and overwrites every file.
 
 Run with:
     pixi run refresh_market_index_list      # Step 1 only: rebuild index files
@@ -38,11 +39,12 @@ import json
 import logging
 import os
 import sys
-import time
+import threading
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -70,17 +72,17 @@ MARKETS = {
         "label": "USA — S&P 500",
         "suffix": "",            # Yahoo symbol = display symbol
         "currency": "USD",
-        "detail": DATA_DIR / "tickers_us_detail.json",
+        "detail": DATA_DIR / "tickers_us.json",
         "prices": DATA_DIR / "prices_us",
-        "table": DATA_DIR / "scan_table_us.parquet",
+        "table": DATA_DIR / "table_us.parquet",
     },
     "india": {
         "label": "India — Nifty 500",
         "suffix": ".NS",         # Yahoo symbol = display symbol + ".NS"
         "currency": "INR",
-        "detail": DATA_DIR / "tickers_in_detail.json",
+        "detail": DATA_DIR / "tickers_in.json",
         "prices": DATA_DIR / "prices_in",
-        "table": DATA_DIR / "scan_table_in.parquet",
+        "table": DATA_DIR / "table_in.parquet",
     },
 }
 for _m in MARKETS.values():
@@ -139,7 +141,7 @@ def _india_records() -> list[dict]:
 def refresh_index_list(market: str) -> list[str]:
     """Step 1_Refresh_Index_list for one market.
 
-    Deletes the cached detail file (tickers_*_detail.json) and rebuilds it
+    Deletes the cached index-membership file and rebuilds it
     from the upstream source. Only called by
     `pixi run refresh_market_index_list`.
     """
@@ -151,6 +153,7 @@ def refresh_index_list(market: str) -> list[str]:
     records = _us_records() if market == "us" else _india_records()
     cfg["detail"].write_text(json.dumps(records, indent=2))
     syms = sorted({r["symbol"] for r in records})
+    write_refresh_last_updated("index_" + market)
     log.info("[%s] wrote %s (%d records, %d tickers)",
              cfg["label"], cfg["detail"].name, len(records), len(syms))
     return syms
@@ -159,8 +162,8 @@ def refresh_index_list(market: str) -> list[str]:
 def load_tickers(market: str) -> list[str] | None:
     """Cached index membership for a market (None when the file is missing).
 
-    The symbol list is derived from the detail file, which is the single
-    source of truth — there is no separate tickers_*.json any more.
+    The symbol list is derived from the index-membership file, which is the
+    single source of truth — there is no separate symbol-only ticker file.
     """
     p = MARKETS[market]["detail"]
     if not p.exists():
@@ -198,61 +201,135 @@ def _load_universe(market: str) -> list[str] | None:
 # STEP 2 Incremental Load data from year 2000
 #   Daily OHLCV per ticker symbol from Yahoo Finance, cached as parquet.
 #
-#   data/last_updated.json holds ONE timestamp for the whole run. A normal
-#   run reads it, asks Yahoo only for bars from that date onwards, and
-#   appends them to the existing parquet (deduped on date). `--force` is the
-#   only mode that re-downloads the full 2000-onward history and overwrites.
+#   data/last_updated.json holds ONE timestamp PER MARKET. A normal run reads
+#   the stamp of each market it is about to update, asks Yahoo only for bars
+#   from that date onwards, and appends them to the existing parquet (deduped
+#   on date). `--force` is the only mode that re-downloads the full 2000-onward
+#   history and overwrites.
 # ======================================================================
 DEFAULT_START = "2000-01-01"  # full history from 2000 unless --start/--period given
-STALE_AFTER_HOURS = 20        # a run younger than this is skipped entirely
-OVERLAP_DAYS = 7              # re-fetch this many days before last_updated
+OVERLAP_DAYS = 7              # re-fetch this many days before the market stamp
 
 LAST_UPDATED_FILE = DATA_DIR / "last_updated.json"
+_LAST_UPDATED_LOCK = threading.Lock()
+
+# Independent stamps for the three "refresh" actions in the Data Load menu.
+# They are separate from `markets` (which tracks the price/indicator loads) so
+# refreshing one list never makes another look refreshed.
+REFRESH_KEYS = {
+    "index_us": "S&P 500 index list",
+    "index_india": "NIFTY 500 index list",
+    "fno_india": "F&O India list",
+}
+# File each refresh action writes. Used to seed a stamp for data that was
+# generated before the stamps existed, so the buttons never show "never".
+REFRESH_FILES = {
+    "index_us": DATA_DIR / "tickers_us.json",
+    "index_india": DATA_DIR / "tickers_in.json",
+    "fno_india": DATA_DIR / "ticker_in_fno.json",
+}
 
 
-def read_last_updated() -> str | None:
-    """Timestamp of the last successful run, or None if it never ran."""
+def _read_last_updated_file() -> dict:
+    """Parsed last_updated.json (empty dict when missing or unreadable).
+
+    `utf-8-sig` tolerates a BOM, which editors and PowerShell add when the
+    file is rewritten by hand.
+    """
     try:
-        raw = json.loads(LAST_UPDATED_FILE.read_text(encoding="utf-8"))
-        return raw["last_updated"]
-    except (FileNotFoundError, ValueError, KeyError, TypeError):
-        return None
+        raw = json.loads(LAST_UPDATED_FILE.read_text(encoding="utf-8-sig"))
+    except (FileNotFoundError, ValueError, TypeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _update_last_updated_file(mutate) -> None:
+    """Serialised, atomic read-modify-write of last_updated.json.
+
+    The USA and India loads can run at the same time, so the write is
+    serialised and the file is replaced atomically — otherwise one entry can
+    be lost or a reader can see a half-written file.
+    """
+    with _LAST_UPDATED_LOCK:
+        existing = _read_last_updated_file()
+        existing.pop("last_updated", None)   # drop the old global stamp
+        mutate(existing)
+        temp = LAST_UPDATED_FILE.with_suffix(".json.tmp")
+        temp.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        temp.replace(LAST_UPDATED_FILE)
 
 
 def read_market_last_updated(market: str) -> str | None:
-    """Timestamp of the last successful update for one daily market."""
+    """Timestamp of the last successful update for one daily market.
+
+    There is no global stamp: each market owns its own entry, so a run for one
+    market can never make the other look fresh.
+    """
     if market not in ("us", "india"):
         return None
-    try:
-        raw = json.loads(LAST_UPDATED_FILE.read_text(encoding="utf-8"))
-        markets = raw.get("markets")
-        if isinstance(markets, dict) and isinstance(markets.get(market), str):
-            return markets[market]
-        if isinstance(raw.get("last_updated"), str):
-            return raw["last_updated"]
-    except (FileNotFoundError, ValueError, KeyError, TypeError):
-        pass
+    markets = _read_last_updated_file().get("markets")
+    if isinstance(markets, dict) and isinstance(markets.get(market), str):
+        return markets[market]
     return None
 
 
 def write_last_updated(ts: str | None = None, market: str | None = None) -> str:
-    """Stamp a run globally and, when supplied, for one daily market."""
+    """Stamp one daily market's last successful run."""
+    if market not in ("us", "india"):
+        raise ValueError("write_last_updated needs market='us' or 'india'")
     ts = ts or datetime.now(timezone.utc).isoformat(timespec="seconds")
-    existing = {"last_updated": ts}
-    try:
-        saved = json.loads(LAST_UPDATED_FILE.read_text(encoding="utf-8"))
-        if isinstance(saved, dict):
-            existing = saved
-            existing["last_updated"] = ts
-    except (FileNotFoundError, ValueError, KeyError, TypeError):
-        pass
-    if market in ("us", "india"):
+
+    def mutate(existing: dict) -> None:
         markets = existing.get("markets")
         if not isinstance(markets, dict):
             markets = {}
         markets[market] = ts
         existing["markets"] = markets
-    LAST_UPDATED_FILE.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+
+    _update_last_updated_file(mutate)
+    return ts
+
+
+def read_refresh_last_updated(key: str) -> str | None:
+    """Timestamp of the last successful run of one refresh action.
+
+    Falls back to the mtime of the file the action writes, so data generated
+    before these stamps existed still shows a date instead of "never". That
+    fallback is then persisted, so `last_updated.json` stays the single source
+    of truth for every refresh date.
+    """
+    if key not in REFRESH_KEYS:
+        return None
+    stamps = _read_last_updated_file().get("universe_refresh")
+    if isinstance(stamps, dict) and isinstance(stamps.get(key), str):
+        return stamps[key]
+    source = REFRESH_FILES.get(key)
+    if source is None or not source.exists():
+        return None
+    seeded = datetime.fromtimestamp(
+        source.stat().st_mtime, timezone.utc
+    ).isoformat(timespec="seconds")
+    try:
+        write_refresh_last_updated(key, seeded)
+    except OSError:
+        pass   # read-only data dir: still report the date
+    return seeded
+
+
+def write_refresh_last_updated(key: str, ts: str | None = None) -> str:
+    """Stamp one refresh action (index list or F&O list) independently."""
+    if key not in REFRESH_KEYS:
+        raise ValueError(f"unknown refresh key '{key}'")
+    ts = ts or datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def mutate(existing: dict) -> None:
+        stamps = existing.get("universe_refresh")
+        if not isinstance(stamps, dict):
+            stamps = {}
+        stamps[key] = ts
+        existing["universe_refresh"] = stamps
+
+    _update_last_updated_file(mutate)
     return ts
 
 
@@ -304,18 +381,51 @@ def _merge_bars(out_path: Path, new: pd.DataFrame) -> pd.DataFrame:
     return _drop_incomplete_bars(combined)
 
 
-def _market_age_hours(market: str) -> float | None:
-    """Age of the newest cached parquet for one market (None = no cache yet).
+def last_completed_session(market: str) -> date:
+    """Date of the most recent finished trading session for one market."""
+    zone = ZoneInfo("America/New_York" if market == "us" else "Asia/Kolkata")
+    close_hour, close_minute = (16, 0) if market == "us" else (15, 30)
+    local = datetime.now(timezone.utc).astimezone(zone)
+    close_today = local.replace(hour=close_hour, minute=close_minute,
+                                second=0, microsecond=0)
+    if local.weekday() < 5 and local >= close_today:
+        session = close_today
+    else:
+        session = close_today - timedelta(days=1)
+    while session.weekday() >= 5:
+        session -= timedelta(days=1)
+    return session.date()
 
-    Per-market on purpose: `last_updated.json` is a single global timestamp,
-    but running `--usa` then `--india` must not make the second market look
-    fresh just because the first one just ran.
-    """
-    files = list(MARKETS[market]["prices"].glob("*.parquet"))
-    if not files:
+
+def market_last_bar_date(market: str) -> date | None:
+    """Newest daily bar date cached for one market (None = no data yet)."""
+    table = MARKETS[market]["table"]
+    if not table.exists():
         return None
-    newest = max(f.stat().st_mtime for f in files)
-    return (time.time() - newest) / 3600
+    try:
+        frame = pd.read_parquet(table, columns=["last bar"])
+    except Exception:  # noqa: BLE001 - unreadable table means "no data"
+        return None
+    if frame.empty:
+        return None
+    value = frame["last bar"].iloc[0]
+    if value is None or pd.isna(value):
+        return None
+    try:
+        return pd.Timestamp(value).date()
+    except (TypeError, ValueError):
+        return None
+
+
+def market_is_current(market: str) -> bool:
+    """True when this market's cached bars already include the last session.
+
+    Data-driven on purpose: a run stamp (or a fresh file mtime) can be newer
+    than the bars themselves, which used to make a stale market look current
+    and block its refresh until the next close.
+    """
+    last_bar = market_last_bar_date(market)
+    return last_bar is not None and last_bar >= last_completed_session(market)
 
 
 def _clean_fetch_error(e: Exception) -> str:
@@ -389,16 +499,16 @@ def update_prices(market: str, symbols: list[str], force: bool = False,
     cfg = MARKETS[market]
     suffix = cfg["suffix"]
 
-    # Nothing to do when this market's cache is younger than the threshold.
-    if not force:
-        age_h = _market_age_hours(market)
-        if age_h is not None and age_h <= STALE_AFTER_HOURS:
-            log.info("[%s] cache is fresh (%.1fh old, threshold %dh) — "
-                     "skipping downloads. Use --force to reload anyway.",
-                     cfg["label"], age_h, STALE_AFTER_HOURS)
-            if progress:
-                progress(len(symbols), len(symbols))
-            return {}
+    # Nothing to do when this market's cached bars already include the last
+    # completed session. A fresh file mtime is not enough: a run can rewrite
+    # the parquet without Yahoo returning the missing session.
+    if not force and market_is_current(market):
+        log.info("[%s] data is current (last bar %s) — skipping downloads. "
+                 "Use --force to reload anyway.",
+                 cfg["label"], market_last_bar_date(market))
+        if progress:
+            progress(len(symbols), len(symbols))
+        return {}
 
     # (symbol, start, period, merge)
     jobs: list[tuple[str, str | None, str | None, bool]] = []
@@ -765,9 +875,10 @@ def main():
                "  pixi run update-data --india --start 2023-01-01 --period 1d\n"
                "  pixi run update-data --usa --force --interval 1d\n"
                "\n"
-               "Default is incremental: bars since data/last_updated.json are\n"
-               "appended to the existing parquet files. --force is the only\n"
-               "mode that re-downloads the full 2000-onward history.\n",
+               "Default is incremental: bars since each market's stamp in\n"
+               "data/last_updated.json are appended to the existing parquet\n"
+               "files. --force is the only mode that re-downloads the full\n"
+               "2000-onward history.\n",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--force", action="store_true",
@@ -801,15 +912,18 @@ def main():
 
     markets = _resolve_markets(args.usa, args.india, args.market)
 
-    # ---- one timestamp for the whole run -----------------------------------
-    last_updated = read_last_updated()
+    # ---- one incremental window per market ---------------------------------
+    # Each market resumes from its own stamp, so a USA run never inherits the
+    # India window (or the other way round).
+    since_by_market: dict[str, str | None] = {}
     if args.force:
-        since = None
         log.info("Mode: FULL reload (--force) — every ticker re-downloaded")
     else:
-        since = _incremental_start(last_updated)
-        log.info("Mode: incremental — last updated %s, fetching from %s",
-                 last_updated or "never", since)
+        for m in markets:
+            stamp = read_market_last_updated(m)
+            since_by_market[m] = _incremental_start(stamp)
+            log.info("[%s] incremental — last updated %s, fetching from %s",
+                     MARKETS[m]["label"], stamp or "never", since_by_market[m])
 
     # Describe the Yahoo window once so the log shows what was requested.
     if args.force:
@@ -817,7 +931,7 @@ def main():
                   else f"period={args.period}" if args.period
                   else f"start={DEFAULT_START}")
     else:
-        window = f"start={args.start or since} (incremental)"
+        window = f"start={args.start or 'per-market stamp'} (incremental)"
     log.info("Yahoo window: %s, interval=%s", window, args.interval)
 
     # ---------------- STEP 1_Refresh_Index_list: BYPASSED ---------------------
@@ -839,8 +953,8 @@ def main():
     log.info("")
     log.info("Step 2 Incremental Load data from year 2000 %s", "-" * 30)
 
-    # update_prices() skips a market whose own cache is younger than
-    # STALE_AFTER_HOURS, so a quick re-run costs nothing.
+    # update_prices() skips a market whose cached bars already include the
+    # last completed session, so a quick re-run costs nothing.
     progress_total = max(1, 2 * sum(len(items) for items in tickers.values()))
     progress_state = {"percent": -1}
 
@@ -858,7 +972,7 @@ def main():
         fetch_errors[m] = update_prices(
             m, tickers[m], force=args.force,
             start=args.start, period=args.period, interval=args.interval,
-            since=since,
+            since=since_by_market.get(m),
             workers=(args.download_workers or args.scan_workers or (os.cpu_count() or 1)),
             progress=lambda done, _total, offset=base: report_progress(offset + done),
         )
@@ -876,11 +990,12 @@ def main():
         )
         progress_done += len(tickers[m])
 
-    # Stamp the run so the next incremental load knows where to resume.
+    # Stamp each market so its next incremental load knows where to resume.
     log.info("")
     for m in tickers:
         write_last_updated(market=m)
-    log.info("Last updated: %s", read_last_updated())
+        log.info("[%s] last updated: %s", MARKETS[m]["label"],
+                 read_market_last_updated(m))
     log.info("PROGRESS:%d/%d", progress_total, progress_total)
 
 

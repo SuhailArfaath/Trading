@@ -11,8 +11,9 @@ Endpoints:
     GET  /api/markets/{m}/scan          -> full scan table for one market
     GET  /api/intraday/nifty200/config  -> CPU and Yahoo worker limits
     POST /api/intraday/nifty200         -> refresh cached 1m bars + indicators
-    GET  /api/last-updated              -> {"last_updated": "<iso>" | null}
+    GET  /api/last-updated              -> per-market load stamps, per-action refresh stamps
     POST /api/refresh-index             -> run `pixi run refresh_market_index_list`
+    POST /api/refresh-fno-india         -> build Yahoo metadata for IDO/STO symbols in data/Bhav.csv
     POST /api/update-data               -> run `pixi run update-data`
     POST /api/update-data/jobs          -> start a progress-reporting update
     GET  /api/update-data/jobs/{id}     -> read update progress/result
@@ -21,7 +22,6 @@ Endpoints:
 """
 from __future__ import annotations
 
-import io
 import json
 import os
 import queue
@@ -32,6 +32,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
@@ -39,7 +40,6 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
-import requests
 import yfinance as yf
 import uvicorn
 from fastapi import FastAPI, Request
@@ -48,9 +48,12 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from get_data import (  # noqa: E402
     MARKETS,
+    REFRESH_KEYS,
     ROOT,
-    read_last_updated,
+    market_last_bar_date,
     read_market_last_updated,
+    read_refresh_last_updated,
+    write_refresh_last_updated,
 )
 from indicators import catalogue as indicator_catalogue  # noqa: E402
 from indicators import compute as indicator_compute  # noqa: E402
@@ -59,14 +62,23 @@ app = FastAPI(title="Trading")
 
 _UPDATE_JOB_LOCK = threading.Lock()
 _UPDATE_JOBS: dict[str, dict] = {}
-_ACTIVE_UPDATE_JOB: str | None = None
+# One running job per key ("us", "india", "intraday", ...) so the S&P 500 and
+# NIFTY 500 incremental loads never block each other.
+_ACTIVE_UPDATE_JOBS: dict[str, str] = {}
 _PROGRESS_LINE = re.compile(r"PROGRESS:(\d+)/(\d+)")
 _UPDATE_TIMEOUT_SECONDS = 1800
-_NIFTY200_DETAIL = ROOT / "data" / "tickers_nifty200_detail.json"
-_NIFTY200_URL = "https://archives.nseindia.com/content/indices/ind_nifty200list.csv"
+_FNO_INDIA_DETAIL = ROOT / "data" / "ticker_in_fno.json"
+_FNO_BHAVCOPY = ROOT / "data" / "Bhav.csv"
+_FNO_INDEX_YAHOO_SYMBOLS = {
+    "BANKNIFTY": "^NSEBANK",
+    "FINNIFTY": "NIFTY_FIN_SERVICE.NS",
+    "MIDCPNIFTY": "NIFTY_MID_SELECT.NS",
+    "NIFTY": "^NSEI",
+    "NIFTYFPI": "NIFTY_FPI_150.NS",
+    "NIFTYNXT50": "^NSMIDCP",
+}
 _INTRADAY_LOCK = threading.Lock()
-_INTRADAY_CACHE_DIR = ROOT / "prices_intraday_nifty200"
-_INTRADAY_CACHE_DB = _INTRADAY_CACHE_DIR / "minute_bars.sqlite3"
+_INTRADAY_CACHE_DB = ROOT / "data" / "tickers_in_fno.sqlite3"
 _INTRADAY_INTERVALS = {"1m", "2m", "5m"}
 _INTRADAY_HISTORY_DAYS = 5
 _INDIA_ZONE = ZoneInfo("Asia/Kolkata")
@@ -76,11 +88,14 @@ _INTRADAY_COLUMNS = [
     {"key": "symbol", "label": "Ticker", "kind": "text"},
     {"key": "name", "label": "Name", "kind": "text"},
     {"key": "sector", "label": "Sector", "kind": "text"},
+    {"key": "industry", "label": "Industry", "kind": "text"},
     {"key": "price", "label": "Price (INR)", "kind": "num", "dec": 2},
+    {"key": "buy", "label": "Buy", "kind": "text"},
+    {"key": "sell", "label": "Sell", "kind": "text"},
     {"key": "adx", "label": "ADX", "kind": "num", "dec": 2},
-    {"key": "rvol", "label": "Relative Volume", "kind": "num", "dec": 2},
+    {"key": "rvol", "label": "RVOL", "kind": "num", "dec": 2},
     {"key": "macd", "label": "MACD", "kind": "num", "dec": 4},
-    {"key": "stoch_rsi", "label": "Stochastic RSI", "kind": "num", "dec": 2},
+    {"key": "stoch_rsi", "label": "S-RSI", "kind": "num", "dec": 2},
 ]
 
 
@@ -240,24 +255,18 @@ def _daily_candle_status(market: str) -> dict:
     now = datetime.now(timezone.utc)
     next_close, completed_close = _market_closes(market, now)
     updated = read_market_last_updated(market)
-    if updated:
-        try:
-            updated_at = datetime.fromisoformat(updated)
-            if updated_at.tzinfo is None:
-                updated_at = updated_at.replace(tzinfo=timezone.utc)
-            updated_at = updated_at.astimezone(timezone.utc)
-        except ValueError:
-            updated_at = None
-    else:
-        updated_at = None
+    last_bar = market_last_bar_date(market)
 
-    enabled = updated_at is None or updated_at < completed_close.astimezone(timezone.utc)
+    # Current only when the cached bars already include the last completed
+    # session. Anything older (or missing) stays loadable.
+    enabled = last_bar is None or last_bar < completed_close.date()
     remaining_ms = max(0, int((next_close.astimezone(timezone.utc) - now).total_seconds() * 1000))
     if enabled:
         remaining_ms = 0
     return {
         "enabled": enabled,
         "last_updated": updated,
+        "last_bar": last_bar.isoformat() if last_bar else None,
         "next_close": next_close.astimezone(timezone.utc).isoformat(),
         "completed_close": completed_close.astimezone(timezone.utc).isoformat(),
         "remaining_ms": remaining_ms,
@@ -266,14 +275,28 @@ def _daily_candle_status(market: str) -> dict:
 
 @app.get("/api/last-updated")
 def last_updated() -> dict:
-    """Timestamp of the last successful `update-data` run (null if never)."""
+    """Per-market load stamps, per-action refresh stamps, and candle status."""
     return {
-        "last_updated": read_last_updated(),
         "markets": {
             market: _daily_candle_status(market)
             for market in ("us", "india")
         },
+        "universe_refresh": {
+            key: read_refresh_last_updated(key)
+            for key in REFRESH_KEYS
+        },
     }
+
+
+def _child_env() -> dict[str, str]:
+    """Environment for child pipeline runs.
+
+    The pipeline logs non-ASCII text (em dashes in market labels). On Windows
+    Python encodes stdout with the console codepage when it is a pipe, so the
+    server's UTF-8 decoder used to turn those characters into ``. Forcing the
+    child to UTF-8 keeps the log readable in the UI.
+    """
+    return {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
 
 
 def _run_task(task: str, extra: list[str] | None = None,
@@ -288,6 +311,7 @@ def _run_task(task: str, extra: list[str] | None = None,
     try:
         proc = subprocess.run(
             cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=timeout,
+            encoding="utf-8", errors="replace", env=_child_env(),
         )
     except FileNotFoundError:
         # Map the pixi task to its direct entry point.
@@ -303,7 +327,9 @@ def _run_task(task: str, extra: list[str] | None = None,
         fallback = [sys.executable, str(ROOT / "src" / "get_data.py"), *direct, *extra]
         try:
             proc = subprocess.run(
-                fallback, cwd=str(ROOT), capture_output=True, text=True, timeout=timeout,
+                fallback, cwd=str(ROOT), capture_output=True, text=True,
+                timeout=timeout, encoding="utf-8", errors="replace",
+                env=_child_env(),
             )
         except subprocess.TimeoutExpired:
             return JSONResponse(
@@ -339,28 +365,29 @@ def _update_job(job_id: str, **changes) -> None:
             job.update(changes)
 
 
-def _start_progress_job(target, *args) -> JSONResponse:
-    global _ACTIVE_UPDATE_JOB
+def _start_progress_job(target, *args, key: str = "default") -> JSONResponse:
     with _UPDATE_JOB_LOCK:
-        active = _UPDATE_JOBS.get(_ACTIVE_UPDATE_JOB)
+        active = _UPDATE_JOBS.get(_ACTIVE_UPDATE_JOBS.get(key, ""))
         if active and active["status"] == "running":
             return JSONResponse(
                 {"ok": False, "error": "An incremental load is already running."},
                 status_code=409,
             )
-        for old_id in list(_UPDATE_JOBS):
-            _UPDATE_JOBS.pop(old_id, None)
+        for old_id, old_job in list(_UPDATE_JOBS.items()):
+            if old_job.get("key") == key and old_job["status"] != "running":
+                _UPDATE_JOBS.pop(old_id, None)
 
         job_id = uuid.uuid4().hex
         _UPDATE_JOBS[job_id] = {
             "job_id": job_id,
+            "key": key,
             "status": "running",
             "ok": None,
             "progress": 0,
             "log": "",
             "error": None,
         }
-        _ACTIVE_UPDATE_JOB = job_id
+        _ACTIVE_UPDATE_JOBS[key] = job_id
         threading.Thread(
             target=target, args=(job_id, *args), daemon=True,
         ).start()
@@ -379,7 +406,7 @@ def _run_update_job(job_id: str, extra: list[str]) -> None:
             proc = subprocess.Popen(
                 command, cwd=str(ROOT), stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                errors="replace", bufsize=1,
+                errors="replace", bufsize=1, env=_child_env(),
             )
         except FileNotFoundError:
             fallback = [
@@ -388,7 +415,7 @@ def _run_update_job(job_id: str, extra: list[str]) -> None:
             proc = subprocess.Popen(
                 fallback, cwd=str(ROOT), stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                errors="replace", bufsize=1,
+                errors="replace", bufsize=1, env=_child_env(),
             )
 
         lines: queue.Queue[str | None] = queue.Queue()
@@ -466,6 +493,151 @@ def refresh_index(market: str | None = None):
     return _run_task("refresh_market_index_list", extra)
 
 
+def _fno_symbols_from_bhavcopy(bhavcopy_path: Path) -> tuple[list[str], str]:
+    required_columns = {"TradDt", "FinInstrmTp", "TckrSymb"}
+    try:
+        bhavcopy = pd.read_csv(bhavcopy_path, usecols=required_columns)
+    except ValueError as exc:
+        raise ValueError(
+            "Bhav.csv is not the NSE F&O UDiFF Common Bhavcopy Final file "
+            "or is missing required columns."
+        ) from exc
+    if bhavcopy.empty:
+        raise ValueError("Bhav.csv contains no F&O records.")
+
+    instrument_types = bhavcopy["FinInstrmTp"].astype(str).str.strip().str.upper()
+    fno_symbols = sorted(set(
+        bhavcopy.loc[instrument_types.isin({"IDO", "STO"}), "TckrSymb"]
+        .dropna()
+        .astype(str)
+        .str.strip()
+        .str.upper()
+    ))
+    if not fno_symbols:
+        raise ValueError("Bhav.csv contains no IDO or STO symbols.")
+
+    trade_dates = pd.to_datetime(bhavcopy["TradDt"], errors="coerce").dropna()
+    if trade_dates.empty:
+        raise ValueError("Bhav.csv has no valid trade date.")
+    return fno_symbols, trade_dates.max().date().isoformat()
+
+
+def _fetch_yahoo_fno_metadata(symbol: str) -> dict:
+    yahoo_symbol = _FNO_INDEX_YAHOO_SYMBOLS.get(symbol, symbol + ".NS")
+    info = yf.Ticker(yahoo_symbol).get_info()
+    company_name = info.get("longName") or info.get("shortName")
+    if not company_name:
+        raise ValueError(f"Yahoo Finance returned no company name for {yahoo_symbol}")
+    company_name = str(company_name).strip().removesuffix(" Limited").rstrip()
+    return {
+        "symbol": symbol,
+        "company_name": company_name,
+        "sector": info.get("sector"),
+        "industry": info.get("industry"),
+    }
+
+
+def _write_json_atomically(path: Path, records: list[dict]) -> None:
+    temp_path = path.with_suffix(path.suffix + ".tmp")
+    try:
+        temp_path.write_text(json.dumps(records, indent=2), encoding="utf-8")
+        os.replace(temp_path, path)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+
+@app.post("/api/refresh-fno-india")
+def refresh_fno_india(workers: int | None = None):
+    """Fetch Yahoo metadata for unique IDO/STO symbols in data/Bhav.csv."""
+    worker_count = _intraday_default_workers() if workers is None else workers
+    if not 1 <= worker_count <= _intraday_max_workers():
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": (
+                    f"workers must be between 1 and {_intraday_max_workers()}"
+                ),
+            },
+            status_code=400,
+        )
+    if not _FNO_BHAVCOPY.is_file():
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": (
+                    "data/Bhav.csv was not found. Download and extract the NSE "
+                    "F&O-UDiFF Common Bhavcopy Final file, rename it Bhav.csv, "
+                    "and place it in the data folder."
+                ),
+            },
+            status_code=400,
+        )
+    try:
+        symbols, trade_date = _fno_symbols_from_bhavcopy(_FNO_BHAVCOPY)
+    except (OSError, ValueError, pd.errors.ParserError) as exc:
+        return JSONResponse(
+            {"ok": False, "error": f"Could not refresh F&O India list: {exc}"},
+            status_code=400,
+        )
+
+    metadata_by_symbol = {}
+    failures = {}
+    with ThreadPoolExecutor(max_workers=min(worker_count, len(symbols))) as executor:
+        futures = {
+            executor.submit(_fetch_yahoo_fno_metadata, symbol): symbol
+            for symbol in symbols
+        }
+        for future in as_completed(futures):
+            symbol = futures[future]
+            try:
+                metadata_by_symbol[symbol] = future.result()
+            except Exception as exc:
+                failures[symbol] = f"{type(exc).__name__}: {exc}"
+    if failures:
+        summary = "; ".join(
+            f"{symbol}: {reason}"
+            for symbol, reason in list(sorted(failures.items()))[:10]
+        )
+        remaining = len(failures) - min(len(failures), 10)
+        if remaining:
+            summary += f"; and {remaining} more"
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": (
+                    f"Yahoo Finance metadata failed for {len(failures)} of "
+                    f"{len(symbols)} symbols. No files were replaced. {summary}"
+                ),
+            },
+            status_code=502,
+        )
+
+    records = [metadata_by_symbol[symbol] for symbol in symbols]
+    with _INTRADAY_LOCK:
+        _write_json_atomically(_FNO_INDIA_DETAIL, records)
+        if _INTRADAY_CACHE_DB.exists():
+            connection = _open_intraday_cache()
+            try:
+                connection.execute("DELETE FROM intraday_table")
+                connection.commit()
+            finally:
+                connection.close()
+    write_refresh_last_updated("fno_india")
+
+    return {
+        "ok": True,
+        "log": (
+            f"Wrote {len(records)} unique IDO/STO symbols to "
+            f"data/ticker_in_fno.json (Bhavcopy trade date {trade_date}, "
+            f"{worker_count} workers)."
+        ),
+        "count": len(records),
+        "trade_date": trade_date,
+        "workers": worker_count,
+    }
+
+
 @app.post("/api/update-data")
 def update_data(market: str | None = None):
     """Run `pixi run update-data` (Step 2 prices + Step 3 indicators).
@@ -522,7 +694,7 @@ def start_update_job(market: str | None = None, scan_workers: int | None = None,
     if download_workers is not None:
         extra.extend(["--download-workers", str(download_workers)])
 
-    return _start_progress_job(_run_update_job, extra)
+    return _start_progress_job(_run_update_job, extra, key=market or "all")
 
 
 @app.get("/api/update-data/jobs/{job_id}")
@@ -540,17 +712,27 @@ def update_job_status(job_id: str):
 @app.get("/api/markets/{market}/scan")
 def scan(market: str):
     if market == "nifty200":
-        records = _nifty200_records()
+        records = _fno_records()
         columns = [
             {"key": "symbol", "label": "Ticker", "kind": "text"},
             {"key": "name", "label": "Name", "kind": "text"},
+            {"key": "sector", "label": "Sector", "kind": "text"},
+            {"key": "industry", "label": "Industry", "kind": "text"},
         ]
         return {
             "market": market,
-            "label": "Intraday — NIFTY 200",
+            "label": "Intraday-FNO",
             "currency": "INR",
             "columns": columns,
-            "rows": [[record["symbol"], record.get("name", "")] for record in records],
+            "rows": [
+                [
+                    record["symbol"],
+                    record.get("name", ""),
+                    record.get("sector", ""),
+                    record.get("industry", ""),
+                ]
+                for record in records
+            ],
             "n": len(records),
         }
     if market not in MARKETS:
@@ -564,44 +746,67 @@ def scan(market: str):
     return p
 
 
-def _nifty200_records() -> list[dict]:
-    """Load cached NIFTY 200 constituents, fetching the official NSE list once."""
-    if _NIFTY200_DETAIL.exists():
-        records = json.loads(_NIFTY200_DETAIL.read_text(encoding="utf-8"))
-        if not isinstance(records, list) or not records:
-            raise ValueError(f"{_NIFTY200_DETAIL.name} is empty or invalid")
-        return records
+def _fno_records() -> list[dict]:
+    """Load the complete F&O universe and normalize its display metadata."""
+    if not _FNO_INDIA_DETAIL.exists():
+        raise FileNotFoundError(
+            f"{_FNO_INDIA_DETAIL.name} was not found; refresh the F&O India list first"
+        )
+    records = json.loads(_FNO_INDIA_DETAIL.read_text(encoding="utf-8"))
+    if not isinstance(records, list) or not records:
+        raise ValueError(f"{_FNO_INDIA_DETAIL.name} is empty or invalid")
+    normalized_records = []
+    for record in records:
+        if not isinstance(record, dict) or not record.get("symbol"):
+            raise ValueError(f"{_FNO_INDIA_DETAIL.name} contains an invalid ticker record")
+        company_name = str(record.get("company_name") or "").strip()
+        normalized_records.append({
+            "symbol": str(record["symbol"]).strip().upper(),
+            "name": company_name.removesuffix(" Limited").rstrip(),
+            "sector": record.get("sector") or "",
+            "industry": record.get("industry") or "",
+        })
+    return normalized_records
 
-    response = requests.get(
-        _NIFTY200_URL,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; Trading scanner)"},
-        timeout=30,
+
+def _signal_state(bars: pd.DataFrame) -> str | None:
+    """Latest Pine "Shama ORB, VWAP, EMA5 + MACD" signal state.
+
+    Only the EMA(5)/VWAP crossover state machine drives the signal — the ORB
+    lines and MACD plots in the script are display-only and never feed it.
+    Returns "buy" while the most recent crossover is EMA5 above VWAP, "sell"
+    while it is below, and None when there is no crossover yet.
+    """
+    close = bars["Close"]
+    volume = bars["Volume"].fillna(0)
+    if len(close) < 2:
+        return None
+
+    ema5 = close.ewm(span=5, adjust=False).mean()
+    # ta.vwap() is session-anchored, so accumulate per NSE trading day.
+    session = bars.index.tz_convert(_INDIA_ZONE).date
+    traded = close * volume
+    vwap = (
+        traded.groupby(session).cumsum()
+        / volume.groupby(session).cumsum().replace(0, np.nan)
     )
-    response.raise_for_status()
-    constituents = pd.read_csv(io.StringIO(response.text))
-    required = {"Symbol", "Company Name"}
-    if not required.issubset(constituents.columns):
-        raise ValueError("NSE NIFTY 200 constituents CSV has an unexpected format")
-    if "Series" in constituents.columns:
-        constituents = constituents[constituents["Series"].astype(str).str.strip() == "EQ"]
-    sector_column = "Industry" if "Industry" in constituents.columns else None
-    records = [
-        {
-            "symbol": str(row["Symbol"]).strip().upper(),
-            "name": str(row["Company Name"]).strip(),
-            "sector": str(row[sector_column]).strip() if sector_column else "",
-        }
-        for row in constituents.drop_duplicates(subset="Symbol").to_dict("records")
-        if str(row["Symbol"]).strip()
-    ]
-    if not records:
-        raise ValueError("NSE returned no NIFTY 200 constituents")
-    _NIFTY200_DETAIL.write_text(json.dumps(records, indent=2), encoding="utf-8")
-    return records
+
+    above = ema5 > vwap
+    below = ema5 < vwap
+    buy_condition = above & ~above.shift(1, fill_value=False)
+    sell_condition = below & ~below.shift(1, fill_value=False)
+
+    last_signal = ""
+    for is_buy, is_sell in zip(buy_condition, sell_condition):
+        if is_buy and last_signal != "buy":
+            last_signal = "buy"
+        elif is_sell and last_signal != "sell":
+            last_signal = "sell"
+    return last_signal or None
 
 
 def _intraday_indicators(bars: pd.DataFrame) -> dict:
-    """Compute the latest ADX, relative volume, MACD line, and Stoch RSI."""
+    """Compute the latest ADX, relative volume, MACD line, Stoch RSI, and signals."""
     high, low, close = bars["High"], bars["Low"], bars["Close"]
     volume = bars["Volume"].fillna(0)
     previous_close = close.shift(1)
@@ -631,7 +836,10 @@ def _intraday_indicators(bars: pd.DataFrame) -> dict:
         span=26, adjust=False
     ).mean()
     relative_volume = volume / volume.rolling(20, min_periods=20).mean().shift(1)
+    signal = _signal_state(bars)
     return {
+        "buy": "buy" if signal == "buy" else None,
+        "sell": "sell" if signal == "sell" else None,
         "adx": adx.iloc[-1],
         "rvol": relative_volume.iloc[-1],
         "macd": macd_line.iloc[-1],
@@ -649,7 +857,7 @@ def _intraday_default_workers() -> int:
 
 
 def _open_intraday_cache() -> sqlite3.Connection:
-    _INTRADAY_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    _INTRADAY_CACHE_DB.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(_INTRADAY_CACHE_DB, timeout=30)
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute(
@@ -683,6 +891,14 @@ def _open_intraday_cache() -> sqlite3.Connection:
         )
         """
     )
+    # Older caches predate the Buy column; add it in place.
+    columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(intraday_table)")
+    }
+    if "buy" not in columns:
+        connection.execute("ALTER TABLE intraday_table ADD COLUMN buy TEXT")
+    if "sell" not in columns:
+        connection.execute("ALTER TABLE intraday_table ADD COLUMN sell TEXT")
     return connection
 
 
@@ -778,10 +994,14 @@ def _india_session_cutoff(now: datetime | None = None) -> int:
 def _sync_intraday_cache(workers: int,
                          records: list[dict] | None = None,
                          progress: Callable[[int, int], None] | None = None) -> dict:
-    records = records if records is not None else _nifty200_records()
+    records = records if records is not None else _fno_records()
     symbols = [record["symbol"] for record in records]
     if not symbols:
-        raise ValueError("NSE returned no NIFTY 200 constituents")
+        raise ValueError("F&O India list contains no ticker symbols")
+    yahoo_symbols = {
+        symbol: _FNO_INDEX_YAHOO_SYMBOLS.get(symbol, symbol + ".NS")
+        for symbol in symbols
+    }
 
     with _INTRADAY_LOCK:
         connection = _open_intraday_cache()
@@ -807,7 +1027,7 @@ def _sync_intraday_cache(workers: int,
             downloaded_count = 0
             if full_symbols:
                 downloaded = _download_intraday_batch(
-                    [symbol + ".NS" for symbol in full_symbols], workers
+                    [yahoo_symbols[symbol] for symbol in full_symbols], workers
                 )
                 batches.append((full_symbols, downloaded))
                 downloaded_count += len(full_symbols)
@@ -820,7 +1040,7 @@ def _sync_intraday_cache(workers: int,
                 )
                 start = earliest_utc.astimezone(_INDIA_ZONE)
                 downloaded = _download_intraday_batch(
-                    [symbol + ".NS" for symbol in incremental_symbols],
+                    [yahoo_symbols[symbol] for symbol in incremental_symbols],
                     workers,
                     start=start,
                 )
@@ -835,7 +1055,7 @@ def _sync_intraday_cache(workers: int,
             processed_count = 0
             for batch_symbols, downloaded in batches:
                 for symbol in batch_symbols:
-                    bars = _yahoo_intraday_bars(downloaded, symbol + ".NS")
+                    bars = _yahoo_intraday_bars(downloaded, yahoo_symbols[symbol])
                     if bars is not None and not bars.empty:
                         timestamps = bars.index.as_unit("s").asi8
                         bars = bars[timestamps >= cutoff]
@@ -932,7 +1152,7 @@ def _intraday_bars(symbol: str, interval: str) -> pd.DataFrame | None:
     """Read NIFTY 200 bars exclusively from the rolling SQLite cache."""
     if interval not in _INTRADAY_INTERVALS:
         raise ValueError("interval must be one of 1m, 2m, or 5m")
-    records = _nifty200_records()
+    records = _fno_records()
     record = next(
         (item for item in records if item["symbol"] == symbol.upper()), None
     )
@@ -957,7 +1177,7 @@ def intraday_nifty200_config():
 
 def _build_intraday_response(interval: str, workers: int,
                              progress: Callable[[int, int], None] | None = None) -> dict:
-    records = _nifty200_records()
+    records = _fno_records()
     cache = _sync_intraday_cache(workers, records, progress)
     rows = []
     snapshot_rows = []
@@ -973,7 +1193,8 @@ def _build_intraday_response(interval: str, workers: int,
             price = bars["Close"].iloc[-1]
         except (KeyError, ValueError):
             indicators = {
-                "adx": None, "rvol": None, "macd": None, "stoch_rsi": None,
+                "buy": None, "sell": None, "adx": None, "rvol": None,
+                "macd": None, "stoch_rsi": None,
             }
             price = None
 
@@ -981,6 +1202,7 @@ def _build_intraday_response(interval: str, workers: int,
             "symbol": record["symbol"],
             "name": record.get("name", ""),
             "sector": record.get("sector", ""),
+            "industry": record.get("industry", ""),
             "price": price,
             **indicators,
         }
@@ -995,6 +1217,8 @@ def _build_intraday_response(interval: str, workers: int,
             _py(values["rvol"]),
             _py(values["macd"]),
             _py(values["stoch_rsi"]),
+            _py(values["buy"]),
+            _py(values["sell"]),
             datetime.now(timezone.utc).isoformat(),
         ))
         if progress:
@@ -1006,8 +1230,9 @@ def _build_intraday_response(interval: str, workers: int,
         connection.executemany(
             """
             INSERT INTO intraday_table
-            (interval, symbol, name, sector, price, adx, rvol, macd, stoch_rsi, refreshed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (interval, symbol, name, sector, price, adx, rvol, macd, stoch_rsi,
+             buy, sell, refreshed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             snapshot_rows,
         )
@@ -1017,7 +1242,7 @@ def _build_intraday_response(interval: str, workers: int,
 
     return {
         "market": "nifty200",
-        "label": "Intraday — NIFTY 200",
+        "label": "Intraday-FNO",
         "currency": "INR",
         "interval": interval,
         "refreshed_at": datetime.now(timezone.utc).isoformat(),
@@ -1030,13 +1255,13 @@ def _build_intraday_response(interval: str, workers: int,
 
 def _build_cached_intraday_response(interval: str) -> dict:
     """Build the table from SQLite without contacting Yahoo or spawning workers."""
-    records = _nifty200_records()
+    records = _fno_records()
     connection = _open_intraday_cache()
     try:
         snapshot = pd.read_sql_query(
             """
-            SELECT symbol, name, sector, price, adx, rvol, macd, stoch_rsi,
-                   refreshed_at
+            SELECT symbol, name, sector, price, adx, rvol, macd, stoch_rsi, buy,
+                   sell, refreshed_at
             FROM intraday_table
             WHERE interval = ?
             ORDER BY rowid
@@ -1067,8 +1292,12 @@ def _build_cached_intraday_response(interval: str) -> dict:
         "source_timezone": "Asia/Kolkata",
     }
     if not snapshot.empty:
+        cached_by_symbol = {
+            str(row.symbol).upper(): row
+            for row in snapshot.itertuples(index=False)
+        }
         snapshot_counts = {
-            "cached_stocks": int(len(snapshot)),
+            "cached_stocks": len(cached_by_symbol),
             "cached_bars": 0,
             "new_bars": 0,
             "updated_stocks": 0,
@@ -1076,23 +1305,26 @@ def _build_cached_intraday_response(interval: str) -> dict:
             "latest_bar_ist": latest_bar_ist,
             "source_timezone": "Asia/Kolkata",
         }
-        rows = [
-            [
-                _py(row.symbol),
-                _py(row.name),
-                _py(row.sector),
-                _py(row.price),
-                _py(row.adx),
-                _py(row.rvol),
-                _py(row.macd),
-                _py(row.stoch_rsi),
-            ]
-            for row in snapshot.itertuples(index=False)
-        ]
+        rows = []
+        for record in records:
+            cached = cached_by_symbol.get(record["symbol"])
+            rows.append([
+                record["symbol"],
+                record.get("name", ""),
+                record.get("sector", ""),
+                record.get("industry", ""),
+                _py(cached.price) if cached else None,
+                _py(cached.buy) if cached else None,
+                _py(cached.sell) if cached else None,
+                _py(cached.adx) if cached else None,
+                _py(cached.rvol) if cached else None,
+                _py(cached.macd) if cached else None,
+                _py(cached.stoch_rsi) if cached else None,
+            ])
         refreshed_at = str(snapshot["refreshed_at"].iloc[0]) if "refreshed_at" in snapshot else datetime.now(timezone.utc).isoformat()
         return {
             "market": "nifty200",
-            "label": "Intraday — NIFTY 200",
+            "label": "Intraday-FNO",
             "currency": "INR",
             "interval": interval,
             "refreshed_at": refreshed_at,
@@ -1155,7 +1387,8 @@ def _build_cached_intraday_response(interval: str) -> dict:
             price = bars["Close"].iloc[-1]
         except (KeyError, ValueError):
             indicators = {
-                "adx": None, "rvol": None, "macd": None, "stoch_rsi": None,
+                "buy": None, "sell": None, "adx": None, "rvol": None,
+                "macd": None, "stoch_rsi": None,
             }
             price = None
 
@@ -1163,6 +1396,7 @@ def _build_cached_intraday_response(interval: str) -> dict:
             "symbol": record["symbol"],
             "name": record.get("name", ""),
             "sector": record.get("sector", ""),
+            "industry": record.get("industry", ""),
             "price": price,
             **indicators,
         }
@@ -1170,7 +1404,7 @@ def _build_cached_intraday_response(interval: str) -> dict:
 
     return {
         "market": "nifty200",
-        "label": "Intraday — NIFTY 200",
+        "label": "Intraday-FNO",
         "currency": "INR",
         "interval": interval,
         "refreshed_at": datetime.now(timezone.utc).isoformat(),
@@ -1225,7 +1459,8 @@ def start_intraday_nifty200_job(interval: str = "1m", workers: int | None = None
             {"error": f"workers must be between 1 and {_intraday_max_workers()}"},
             status_code=400,
         )
-    return _start_progress_job(_run_intraday_job, interval, worker_count)
+    return _start_progress_job(_run_intraday_job, interval, worker_count,
+                               key="intraday")
 
 
 @app.post("/api/intraday/nifty200")
@@ -1248,6 +1483,50 @@ def intraday_nifty200(interval: str = "5m", workers: int | None = None):
             {"error": f"Yahoo Finance intraday fetch failed: {type(exc).__name__}: {exc}"},
             status_code=502,
         )
+
+
+@app.get("/api/intraday/nifty200/status")
+def intraday_nifty200_status():
+    """Report whether the F&O ticker list and the intraday cache are ready.
+
+    The first-run prompt uses this to mark completed steps, so a user who has
+    already generated the files sees the flow resume at the right step.
+    """
+    fno_ready = False
+    if _FNO_INDIA_DETAIL.exists():
+        try:
+            records = json.loads(_FNO_INDIA_DETAIL.read_text(encoding="utf-8"))
+            fno_ready = isinstance(records, list) and bool(records)
+        except (OSError, ValueError):
+            fno_ready = False
+
+    cache_ready = False
+    if _INTRADAY_CACHE_DB.exists():
+        try:
+            connection = sqlite3.connect(_INTRADAY_CACHE_DB, timeout=10)
+            try:
+                cache_ready = connection.execute(
+                    "SELECT 1 FROM minute_bars LIMIT 1"
+                ).fetchone() is not None
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            cache_ready = False
+
+    return {
+        "fno_list_ready": fno_ready,
+        "intraday_cache_ready": cache_ready,
+        # Daily markets: the index list (tickers_*.json) and the scan table
+        # (table_*.parquet). The first-run prompt uses these to show the same
+        # guided flow as Intraday-FNO when a market has never been loaded.
+        "markets": {
+            market: {
+                "list_ready": MARKETS[market]["detail"].exists(),
+                "table_ready": MARKETS[market]["table"].exists(),
+            }
+            for market in ("us", "india")
+        },
+    }
 
 
 @app.get("/api/intraday/nifty200/cache")

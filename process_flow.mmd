@@ -10,10 +10,10 @@ flowchart TD
 
     START2(["pixi run update-data<br/>[--usa | --india] [--force]<br/>[--start D] [--period P] [--interval I]"]) --> M0
     M0["main()"] --> M1["_resolve_markets(usa, india, market)<br/>explicit --usa/--india win, else both"]
-    M1 --> M2["read_last_updated()<br/>data/last_updated.json"]
+    M1 --> M2["read_market_last_updated(m)<br/>data/last_updated.json markets.m"]
     M2 --> M3{"--force ?"}
     M3 -->|yes| M4["since = None<br/>FULL reload mode"]
-    M3 -->|no| M5["since = _incremental_start(last_updated)<br/>= last_updated minus 7 days<br/>DEFAULT_START 2000-01-01 if no stamp"]
+    M3 -->|no| M5["since_by_market[m] = _incremental_start(stamp)<br/>= that market's stamp minus 7 days<br/>DEFAULT_START 2000-01-01 if no stamp"]
     M4 --> M6
     M5 --> M6["log Yahoo window + interval"]
     M6 --> M7
@@ -29,8 +29,8 @@ flowchart TD
         RM4 --> RM5{"market ?"}
         RM5 -->|us| RM6["_us_records()<br/>scrape Wikipedia S&P 500 table<br/>pd.read_html, BRK.B becomes BRK-B"]
         RM5 -->|india| RM7["_india_records()<br/>download NSE ind_nifty500list.csv<br/>Series == EQ, dedupe by Symbol"]
-        RM6 --> RM8["write tickers_us_detail.json<br/>symbol, name, sector, sub-sector"]
-        RM7 --> RM9["write tickers_in_detail.json<br/>symbol, name, sector"]
+        RM6 --> RM8["write tickers_us.json<br/>symbol, name, sector, sub-sector"]
+        RM7 --> RM9["write tickers_in.json<br/>symbol, name, sector"]
         RM8 --> RM10["return sorted unique symbols<br/>(caller discards it - the json file<br/>is the real output)"]
         RM9 --> RM10
     end
@@ -101,29 +101,34 @@ flowchart TD
         T7 --> T8["append row"]
         T4 --> T9["_fail_reason()<br/>labels Step 2 vs Step 3"]
         T6 --> T9
-        T8 --> T10["DataFrame to scan_table_market.parquet"]
+        T8 --> T10["DataFrame to table_market.parquet"]
         T9 --> T10
     end
 
-    T10 --> F1["write_last_updated()<br/>data/last_updated.json"]
+    T10 --> F1["write_last_updated(market=m)<br/>data/last_updated.json<br/>markets.us / markets.india"]
     F1 --> F2(["done"])
+
+    RM8 --> RS["write_refresh_last_updated('index_us')"]
+    RM9 --> RS2["write_refresh_last_updated('index_india')"]
+    RS --> F2
+    RS2 --> F2
 
     %% ==================================================================
     %% API + UI
     %% ==================================================================
     subgraph API["FastAPI backend - src/api.py"]
         direction TB
-        P1["GET /api/markets/m/scan"] --> P2["payload(m)<br/>read scan_table_market.parquet<br/>to columns + rows JSON"]
-        P3["GET /api/last-updated"] --> P4["read_last_updated()"]
+        P1["GET /api/markets/m/scan"] --> P2["payload(m)<br/>read table_market.parquet<br/>to columns + rows JSON"]
+        P3["GET /api/last-updated"] --> P4["_daily_candle_status(m)<br/>read_market_last_updated(m)<br/>+ market_last_bar_date(m)<br/>+ read_refresh_last_updated(key)<br/>-> universe_refresh"]
         P5["POST /api/update-data"] --> P6["_run_task('update-data')<br/>pixi run update-data"]
         P7["POST /api/refresh-index"] --> P8["_run_task('refresh_market_index_list')"]
     end
 
     subgraph UI["Trading.html - Data Load menu"]
         direction TB
-        W1["Last Updated<br/>GET /api/last-updated"]
-        W2["Refresh Market Index list<br/>POST /api/refresh-index"]
-        W3["Incremental Load<br/>POST /api/update-data"]
+        W1["Section headers<br/>per-market stamp on the right<br/>GET /api/last-updated"]
+        W2["Refresh S&P 500 / NIFTY 500 Index List<br/>POST /api/refresh-index?market="]
+        W3["S&P 500 / NIFTY 500 Incremental Load<br/>POST /api/update-data/jobs?market="]
     end
 
     W1 --> P3
