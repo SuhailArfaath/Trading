@@ -10,7 +10,7 @@ flowchart TD
 
     START2(["pixi run update-data<br/>[--usa | --india] [--force]<br/>[--start D] [--period P] [--interval I]"]) --> M0
     M0["main()"] --> M1["_resolve_markets(usa, india, market)<br/>explicit --usa/--india win, else both"]
-    M1 --> M2["read_market_last_updated(m)<br/>data/last_updated.json markets.m"]
+    M1 --> M2["read_market_last_updated(m)<br/>data/logs/last_updated.json markets.m"]
     M2 --> M3{"--force ?"}
     M3 -->|yes| M4["since = None<br/>FULL reload mode"]
     M3 -->|no| M5["since_by_market[m] = _incremental_start(stamp)<br/>= that market's stamp minus 7 days<br/>DEFAULT_START 2000-01-01 if no stamp"]
@@ -25,12 +25,12 @@ flowchart TD
         direction TB
         RM1 --> RM2["for each market m"]
         RM2 --> RM3["refresh_index_list(m)"]
-        RM3 --> RM4["delete data/tickers_*_detail.json"]
+        RM3 --> RM4["delete data/SNP 500.json + NIFTY 500.json"]
         RM4 --> RM5{"market ?"}
         RM5 -->|us| RM6["_us_records()<br/>scrape Wikipedia S&P 500 table<br/>pd.read_html, BRK.B becomes BRK-B"]
         RM5 -->|india| RM7["_india_records()<br/>download NSE ind_nifty500list.csv<br/>Series == EQ, dedupe by Symbol"]
-        RM6 --> RM8["write tickers_us.json<br/>symbol, name, sector, sub-sector"]
-        RM7 --> RM9["write tickers_in.json<br/>symbol, name, sector"]
+        RM6 --> RM8["write SNP 500.json<br/>symbol, name, sector, sub-sector"]
+        RM7 --> RM9["write NIFTY 500.json<br/>symbol, name, sector"]
         RM8 --> RM10["return sorted unique symbols<br/>(caller discards it - the json file<br/>is the real output)"]
         RM9 --> RM10
     end
@@ -80,7 +80,7 @@ flowchart TD
         U17 -->|no| U19["write parquet, overwrite"]
         U18 --> U19
         U19 --> U20{"any failures ?"}
-        U20 -->|yes| U21["write data/fetch_errors_market.json"]
+        U20 -->|yes| U21["write data/logs/fetch_errors_market.json"]
         U4 --> T0
         U20 -->|no| T0
         U21 --> T0
@@ -105,7 +105,7 @@ flowchart TD
         T9 --> T10
     end
 
-    T10 --> F1["write_last_updated(market=m)<br/>data/last_updated.json<br/>markets.us / markets.india"]
+    T10 --> F1["write_last_updated(market=m)<br/>data/logs/last_updated.json<br/>markets.us / markets.india"]
     F1 --> F2(["done"])
 
     RM8 --> RS["write_refresh_last_updated('index_us')"]

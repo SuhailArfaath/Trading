@@ -28,8 +28,8 @@ pixi run ui                               # open http://localhost:8500
 Index membership is cached in one file per market under `data/`:
 
 ```
-tickers_us.json            # symbol, name, sector, sub-sector
-tickers_in.json
+SNP 500.json               # symbol, name, sector, sub-sector
+NIFTY 500.json
 ```
 
 Each record carries the symbol plus its metadata, so the symbol list used by
@@ -51,8 +51,8 @@ step — it reads the cached files and fails with a hint if they are missing.
 
 ### Incremental vs. full reload
 
-`data/last_updated.json` records one run stamp **per market** and one stamp
-**per refresh action** — there is no global stamp:
+`data/logs/last_updated.json` records one run stamp **per market** and one
+stamp **per refresh action** — there is no global stamp:
 
 ```json
 {
@@ -79,8 +79,8 @@ A normal `pixi run update-data` is **incremental**:
    time).
 3. **Append** the new bars to the existing parquet, deduped on date with the
    newest value winning. The 2000-onward history is never truncated.
-4. Rewrite that market's entry in `last_updated.json` (atomically, so the USA
-   and India loads can run at the same time).
+4. Rewrite that market's entry in `logs/last_updated.json` (atomically, so the
+   USA and India loads can run at the same time).
 
 Because each market resumes from its own stamp, a USA run never inherits the
 India window (or the other way round).
@@ -142,6 +142,9 @@ The frontend is a single-page app (`Trading.html`) built with:
 
 On page load, `cdn/mds_logo.png` animates from the center to the top of the
 screen before the existing splash screen appears, and stays pinned above it.
+The whole sequence is deliberately short: the logo parks after 0.9s, the gold
+overlay starts fading at 1.6s and is gone by 2.2s, at which point the data grid
+mounts.
 
 All of them are cached in `cdn/` and served from `/cdn/...` by the FastAPI
 server, so the app never needs the internet. To pull the latest published
@@ -156,48 +159,150 @@ globals this build-free page expects.
 The FastAPI server (`src/api.py`) serves both the HTML page at `/` and the JSON
 scan endpoints at `/api/markets/{us,india}/scan`.
 
-The **Intraday-FNO** tab downloads five days of 1-minute Yahoo Finance
+The **Intraday** tab downloads five days of 1-minute Yahoo Finance
 bars on first open and caches them in
-`data/tickers_in_fno.sqlite3`. With Live enabled, it checks
+`data/FNO INDIA.sqlite3`. With Live enabled, it checks
 for new 1-minute bars every minute, refreshes a two-minute overlap to capture
 late Yahoo updates, and upserts only those timestamps into the rolling
-five-day cache. An open NIFTY 200 chart reloads its SQLite-backed bars after
-each successful refresh, so it does not race the table's cache update. The
-Workers selector is shown to the left of Data Load and controls Yahoo
-concurrent download threads, daily scan-table processes, and intraday 1-minute
-cache updates. It lists every value from 1 through the machine's logical CPU
-count. The daily scan-table pool is additionally capped by the selected
-market's ticker count. The table and chart's 2m/5m views are aggregated from the cached
-1m bars. With Live off, opening the tab performs the initial backfill and the
-Intraday-FNO button can refresh the cache manually. The table's ticker,
-company, sector, and industry data is loaded directly from
-`data/ticker_in_fno.json`; intraday prices and indicators are cached separately
+five-day cache. Outside the NSE cash session (09:15–15:45 IST, Monday–Friday)
+Live serves the cached table without contacting Yahoo, and the header's Live
+dot turns grey to say so. An open NIFTY 200 chart reloads its SQLite-backed
+bars after each successful refresh, so it does not race the table's cache
+update. The Workers selector is shown to the left of Data Load and controls
+Yahoo concurrent download threads, daily scan-table processes, and intraday
+1-minute cache updates. It lists every value from 1 through the machine's
+logical CPU count. The daily scan-table pool is additionally capped by the
+selected market's ticker count. The table and chart's 2m/5m views are
+aggregated from the cached 1m bars. With Live off, opening the tab performs the
+initial backfill and the Intraday button can refresh the cache manually. The
+table's ticker, company, sector, and industry data is loaded directly from
+`data/FNO INDIA.json`; intraday prices and indicators are cached separately
 in SQLite.
 
-The table's **Buy** and **Sell** columns are computed on every intraday refresh
-(Live tick or Incremental Load) for every FNO ticker. They are a Python port of
-the Pine Script in `src/indicators/buy_signal.txt` and
-`src/indicators/sell_signal.txt` ("Shama ORB, VWAP, EMA5 + MACD"), using the
-script's values unchanged: EMA(5) crossing above session-anchored VWAP sets the
-state to `buy`, a cross below sets it to `sell`. The Buy cell shows `buy` only
-while the latest crossover is a buy, the Sell cell shows `sell` only while it is
-a sell, and the other cell is blank — so at most one of the two is ever filled.
-The ORB lines and MACD plots in those scripts are display-only and do not feed
-the signal.
+The **ADX** column is always computed from 5-minute bars, regardless of the
+interval the table is displaying, so its value is stable across 1m/2m/5m views.
 
-Use **Refresh FNO INDIA List** in Data Load to refresh the intraday universe.
+The **%** column, shown right after Price, is the current session's change:
+the latest close versus the first bar of the latest NSE trading day, rendered
+as `5%` or `5.2%` (negative for a falling day). It is recomputed on every
+intraday refresh alongside the other indicators.
+
+The table's **Signal** column is computed on every intraday refresh (Live tick
+or Incremental Load) for every FNO ticker. It is a Python port of the Pine
+Script in `src/indicators/buy_signal.txt` ("Shama ORB, VWAP, EMA5 + MACD"),
+using all three of the script's indicators:
+
+1. **Direction — EMA(5) vs session-anchored VWAP.** EMA(5) crossing above VWAP
+   sets the state to `buy`, a cross below sets it to `sell`. This is the
+   script's `lastSignal` state machine, unchanged.
+2. **ORB confirmation.** The close must be above the session's opening-range
+   high for a `buy`, or below the opening-range low for a `sell`. The range is
+   the high/low of the first 5 minutes from the 09:15 IST open (`orbLength`),
+   reset each session. A close still inside the range means the market has not
+   picked a side, so the cell stays empty.
+3. **MACD confirmation.** The MACD histogram (`ta.macd(close, 12, 26, 9)`) must
+   be positive for a `buy` and negative for a `sell`.
+
+All three must agree on the latest bar; otherwise the cell is empty. Buy and
+sell are mutually exclusive by construction — the direction is whichever
+crossover happened last — so one column carries both, rendered green for `buy`
+and red for `sell`. An empty cell means the crossover state and the ORB/MACD
+confirmations do not agree.
+
+The ORB and MACD filters are strict, so expect far fewer populated cells than
+the crossover alone produced: on a typical FNO snapshot roughly a quarter of
+tickers pass all three checks. The whole computation is vectorised and costs
+about 1 ms per ticker.
+
+Use **Refresh FNO India List** in Data Load to refresh the intraday universe.
 Download NSE's **F&O-UDiFF Common Bhavcopy Final**, extract and save it as
 `data/Bhav.csv`, then confirm in the prompt. The app collects unique `TckrSymb`
 values for `IDO` and `STO` instruments, fetches Yahoo Finance company metadata
 using the selected Workers count, and writes `symbol`, `company_name`, `sector`,
-and `industry` fields to `data/ticker_in_fno.json`. A trailing ` Limited`
+and `industry` fields to `data/FNO INDIA.json`. A trailing ` Limited`
 suffix is removed from company names before saving.
+
+Refreshing a ticker list rewrites the `.json` and never downloads bars; the
+incremental load is the only step that fills the cache. What it does to the
+`.sqlite3` depends on the universe:
+
+- **NIFTY 200** creates the cache with its schema only — an empty
+  `minute_bars` and `intraday_table`, roughly 20 KB.
+- **FNO INDIA** leaves the cache untouched when it does not exist, and only
+  clears `intraday_table` when it does. Creating one here would leave a stray
+  20 KB database behind before the user ever runs an incremental load.
+
+Viewing a universe whose cache does not exist yet returns the full ticker list
+with blank indicator cells (`refreshed_at: null`) and leaves the disk
+untouched, so no empty database is left behind. The Index dropdown lists only
+the intraday universes
+(`FNO INDIA`, `NIFTY 200`); the daily index lists (`SNP 500.json`,
+`NIFTY 500.json`) are excluded because they belong to the daily tabs.
+
+Every intraday refresh — a Live tick or an Incremental Load — is timed and
+appended to `data/logs/intraday_timings.json` with its start time, duration in
+seconds, worker count and success flag. The header's **Log** button (left of
+Workers) charts that history: x is the job start time, y is the duration, the
+duration is written above each bar, and the worker count sits in its own row
+just below the axis. `GET /api/intraday/timings` returns the rows (optionally
+filtered by `universe`) and `DELETE /api/intraday/timings` clears them, so
+worker counts can be compared over time.
+
+Each row also carries a `phases` object with the wall-clock seconds of every
+stage, which is what makes a slow tick diagnosable:
+
+| Phase | What it measures |
+| --- | --- |
+| `lock_wait` | time spent waiting for the cache write lock |
+| `download` | the Yahoo Finance request (network-bound, usually the largest) |
+| `parse` | splitting the download into per-ticker frames |
+| `write` | the SQLite upsert |
+| `reused_symbols` | tickers whose last bar did not change, so their indicator row was reused |
+| `recomputed_symbols` | tickers that received a new bar and were recomputed |
+| `indicators` | resample + indicator computation for the recomputed tickers |
+| `snapshot_write` | rewriting `intraday_table` |
+
+### Live refresh cost
+
+A Live tick only does the work that changed:
+
+1. **Market-hours gate.** Outside the NSE cash session (09:15–15:45 IST,
+   Monday–Friday) the server answers from the cache and never contacts Yahoo,
+   so a closed market costs one SQLite read. The Incremental Load button sends
+   `force=true` and always downloads.
+2. **One aggregate query** (`SELECT symbol, MAX(timestamp), COUNT(*) … GROUP BY
+   symbol`) fingerprints every ticker, so the server knows which ones moved.
+3. **Changed-only recomputation.** Tickers whose `(last_bar_ts, bar_count)`
+   match the previous snapshot reuse their stored indicator row. On a quiet
+   minute that is most of the universe, and the indicator phase drops from
+   ~1.5 s to ~0.15 s.
+4. **A warm process pool** computes the remaining tickers. Threads do not help
+   here — pandas holds the GIL and a thread pool measured *slower* than serial
+   — so the pool is a `ProcessPoolExecutor` created once and reused. Each
+   worker reads its own slice of the cache, which keeps the DataFrames out of
+   the pickled payload. The pool size is fixed at the default worker count and
+   deliberately ignores the Workers selector, because resizing it would
+   re-spawn the pool (≈2 s) on every tick that used a different setting.
+5. **A capped read.** Indicators only look at the tail of the history, so each
+   ticker reads its newest 800 one-minute bars instead of all ~1,700. That is
+   ~2 NSE sessions: enough for the session VWAP baseline, and enough for
+   ADX(14) on 5-minute bars to match its full-history value to within 0.01
+   across every ticker measured. Charts still read the full history.
+
+The download is the remaining cost and is not parallelisable further: it is a
+single Yahoo request whose duration depends on Yahoo, not on this app.
+
+`GET /api/intraday/status` reports three flags per universe: `list_ready` (the
+JSON exists and parses), `cache_ready` (the `.sqlite3` file exists) and
+`cache_has_bars` (the cache actually holds minute bars). The first-run flow
+treats `cache_ready` as step 2 complete, so a list refresh alone advances it,
+while `cache_has_bars` tells whether the incremental load has run.
 
 The first-run prompt walks through three steps: refresh the F&O list, load the
 intraday data, then optionally enable the live feed. Each step shows a
 left-to-right light sweep until its file exists, then turns green with a check
-mark. Step 2 stays disabled until `data/ticker_in_fno.json` exists, because the
-intraday download needs the ticker list. `GET /api/intraday/nifty200/status`
+mark. Step 2 stays disabled until `data/FNO INDIA.json` exists, because the
+intraday download needs the ticker list. `GET /api/intraday/status`
 reports `fno_list_ready` and `intraday_cache_ready` from disk, so a user who
 already generated the files resumes at the correct step. Completed steps stay
 clickable so they can be re-run, and the prompt's Close button reloads the page
@@ -206,27 +311,27 @@ button styling used by the S&P 500 and NIFTY 500 sections, except that its
 Intraday-FNO-Live button shows a red left-to-right sweep while Live is off.
 
 The USA and India tabs use the same first-run prompt when their
-`data/table_*.parquet` is missing. It shows the same centered dialog, the same
+`data/SNP 500.parquet` / `data/NIFTY 500.parquet` is missing. It shows the same centered dialog, the same
 welcome text, a Close button, and that market's own section — refresh the index
 list, then run the incremental load. There is no Live button, since daily
 markets have no live feed. The refresh button turns green with a check once
-`data/tickers_*.json` exists, and the incremental button stays disabled until
-then and shows a light sweep until `data/table_*.parquet` exists. Once both
+`data/SNP 500.json` / `data/NIFTY 500.json` exists, and the incremental button stays disabled until
+then and shows a light sweep until the market's parquet table exists. Once both
 steps are done the prompt shows a congratulations message and its Close button
 glows. Closing it reloads the page, so the freshly built table is fetched
 instead of the empty first-run state. Dismissal is tracked per market, so
 closing the USA prompt does not hide the India one.
-`GET /api/intraday/nifty200/status` also reports `markets.us` and
+`GET /api/intraday/status` also reports `markets.us` and
 `markets.india` with `list_ready` and `table_ready` from disk.
 
 Every prompt dialog puts the logo (with the splash halo, ripple rings and
 pulsing glow) at the top centre, with the Close button right-aligned and
 vertically centred on the logo.
 
-The USA, India, and Intraday-FNO checkboxes control which market tabs
+The USA, India, and Intraday checkboxes control which market tabs
 are available, and at least one must remain selected. The selection and
 active market are stored in browser local storage. Data Load has one bordered
-section per tab — **USA-S&P 500**, **INDIA-NIFTY 500**, and **Intraday-FNO** —
+section per tab — **SNP 500**, **NIFTY 500**, and **FNO India** —
 each with its own index-list refresh and incremental-load buttons. The two
 daily loads are independent: they can run at the same time, and each button
 updates only its named market and shows its own progress percentage.
@@ -236,7 +341,7 @@ that market's cached bars already include the last completed session. The
 status is derived from the market's own `last bar` date, so a stale market
 stays loadable even when the other market just ran. Each section header is
 left-aligned with that market's own last-updated stamp on the right; the
-Intraday-FNO header shows the intraday cache's `refreshed_at`.
+Intraday header shows the intraday cache's `refreshed_at`.
 
 The three refresh buttons (S&P 500 index list, NIFTY 500 index list, F&O India
 list) each carry their own last-refreshed date, right-aligned on the button as
@@ -251,6 +356,21 @@ cache updates, and indicator computation.
 Applied chart indicators, including their parameters and duplicate instances,
 are also stored in browser local storage. They remain applied when the chart is
 closed, another stock is opened, or the page is reloaded.
+
+Column filters (the funnel button in each column header) are sticky too. They
+are kept per market tab in browser local storage under
+`trading.columnFilters.v1`, so they survive a page reload, a tab switch, and —
+critically — the live data refresh. While Live is on, the Intraday table is
+rebuilt from fresh rows every minute; the filters are applied to the incoming
+rows rather than reset, so the table keeps showing only the matching tickers.
+Filters are only cleared by the header's **Clear filters** button, which clears
+the active tab alone, or by the popup's own **Reset**.
+
+Column sorting is sticky in the same way. Clicking a header stores that tab's
+sort in browser local storage under `trading.columnSort.v1`, so it survives a
+page reload, a tab switch, and the live data refresh. Each tab keeps its own
+sort, and the saved sort is re-applied after every data swap, so a live tick
+never reorders the table. **Clear filters** also clears the active tab's sort.
 
 ### Custom indicators (Python, `src/indicators`)
 
@@ -308,8 +428,12 @@ back-tested, or driven bar-by-bar by a strategy.
   `data/prices_us/<TICKER>.parquet` (USA) and `data/prices_in/<TICKER>.parquet`
   (India; Yahoo symbols carry a `.NS` suffix). Later runs append only the new
   bars — see [Incremental vs. full reload](#incremental-vs-full-reload).
-- Failures per ticker are recorded in `data/fetch_errors_<market>.json`.
-- `data/last_updated.json` records one run stamp per market (`markets.us`,
+- Failures are recorded under `data/logs/`: per-ticker price failures in
+  `fetch_errors_<market>.json`, F&O metadata failures in
+  `fetch_errors_fno.json`, intraday refresh failures in `intraday_errors.json`,
+  Bhavcopy parse failures in `bhavcopy_errors.json`, and failed pipeline runs
+  in `<task>_errors.json` / `update_errors_<job>.json`.
+- `data/logs/last_updated.json` records one run stamp per market (`markets.us`,
   `markets.india`) and one per universe refresh (`universe_refresh.index_us`,
   `universe_refresh.index_india`, `universe_refresh.fno_india`); there is no
   global stamp. The file is git-ignored: it is per-machine state.
@@ -330,6 +454,8 @@ src/api.py           FastAPI backend — serves JSON API + Trading.html
 src/run_ui.py        launcher: kills anything on port 8500, then starts src/api.py
 src/indicators/      Python indicators (auto-discovered, listed under "Custom" in the indicator menu)
 src/update_cdn.py    refreshes cdn/ from unpkg (latest published versions)
-data/                cache: prices_us/, prices_in/, table_*.parquet,
-                     tickers*_detail.json, last_updated.json
+data/                cache: prices_us/, prices_in/, SNP 500.parquet, NIFTY 500.parquet,
+                     SNP 500.json, NIFTY 500.json, FNO INDIA.json
+data/logs/           last_updated.json (run stamps) + failure reports
+                     (fetch_errors_*.json, intraday_errors.json, ...)
 ```

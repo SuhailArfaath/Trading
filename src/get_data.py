@@ -9,16 +9,18 @@ It deletes the four cached index files and rebuilds them from upstream.
 `pixi run update-data` always bypasses Step 1 and reuses the cached files.
 
 Outputs (under data/):
-  tickers_us.json            index membership (Wikipedia)
-  tickers_in.json            index membership (NSE CSV)
+  SNP 500.json               index membership (Wikipedia)
+  NIFTY 500.json             index membership (NSE CSV)
   prices_us/<SYMBOL>.parquet, prices_in/<SYMBOL>.parquet  daily OHLCV
-  table_us.parquet           flattened table the UI displays (USA)
-  table_in.parquet           (India)
+  SNP 500.parquet            flattened table the UI displays (USA)
+  NIFTY 500.parquet          (India)
   last_updated.json          {"markets": {"us": "<iso>", "india": "<iso>"},
                               "universe_refresh": {"index_us": "<iso>", ...}}
+  logs/                      last_updated.json + every failure report
+                             (fetch_errors_<market>.json, ...)
 
 Incremental by default: a normal run reads each market's own stamp from
-last_updated.json, asks Yahoo only for bars from that date onwards, and
+logs/last_updated.json, asks Yahoo only for bars from that date onwards, and
 APPENDS them to the existing parquet. `--force` is the only mode that
 re-downloads the full 2000-onward history and overwrites every file.
 
@@ -63,26 +65,33 @@ log = logging.getLogger("trading")
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+# Everything that is not a loadable cache lives here: the run stamps and every
+# failure report. Keeping them out of the data folder means the app can never
+# mistake a log file for market data.
+LOGS_DIR = DATA_DIR / "logs"
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
+# Backwards-compatible alias: the folder used to be called `error/`.
+ERROR_DIR = LOGS_DIR
 
 # Each market: its own cache files (detail/, prices/, table) so the USA and
 # India tabs never touch each other's data. The detail file is the single
 # source of truth for index membership — the symbol list is derived from it.
 MARKETS = {
     "us": {
-        "label": "USA — S&P 500",
+        "label": "SNP 500",
         "suffix": "",            # Yahoo symbol = display symbol
         "currency": "USD",
-        "detail": DATA_DIR / "tickers_us.json",
+        "detail": DATA_DIR / "SNP 500.json",
         "prices": DATA_DIR / "prices_us",
-        "table": DATA_DIR / "table_us.parquet",
+        "table": DATA_DIR / "SNP 500.parquet",
     },
     "india": {
-        "label": "India — Nifty 500",
+        "label": "NIFTY 500",
         "suffix": ".NS",         # Yahoo symbol = display symbol + ".NS"
         "currency": "INR",
-        "detail": DATA_DIR / "tickers_in.json",
+        "detail": DATA_DIR / "NIFTY 500.json",
         "prices": DATA_DIR / "prices_in",
-        "table": DATA_DIR / "table_in.parquet",
+        "table": DATA_DIR / "NIFTY 500.parquet",
     },
 }
 for _m in MARKETS.values():
@@ -90,7 +99,7 @@ for _m in MARKETS.values():
 # ======================================================================
 # STEP 1_Refresh_Index_list : Getting stocks list (USA S&P 500 + India Nifty 500)
 #   Which tickers are in each index? Fetched once, then cached to
-#   data/tickers*.json so the app works offline.
+#   data/<market>.json so the app works offline.
 #   USA source:  Wikipedia "List of S&P 500 companies"
 #   India source: NSE's official index-constituents CSV
 #
@@ -201,32 +210,34 @@ def _load_universe(market: str) -> list[str] | None:
 # STEP 2 Incremental Load data from year 2000
 #   Daily OHLCV per ticker symbol from Yahoo Finance, cached as parquet.
 #
-#   data/last_updated.json holds ONE timestamp PER MARKET. A normal run reads
-#   the stamp of each market it is about to update, asks Yahoo only for bars
-#   from that date onwards, and appends them to the existing parquet (deduped
-#   on date). `--force` is the only mode that re-downloads the full 2000-onward
-#   history and overwrites.
+#   data/logs/last_updated.json holds ONE timestamp PER MARKET. A normal run
+#   reads the stamp of each market it is about to update, asks Yahoo only for
+#   bars from that date onwards, and appends them to the existing parquet
+#   (deduped on date). `--force` is the only mode that re-downloads the full
+#   2000-onward history and overwrites.
 # ======================================================================
 DEFAULT_START = "2000-01-01"  # full history from 2000 unless --start/--period given
 OVERLAP_DAYS = 7              # re-fetch this many days before the market stamp
 
-LAST_UPDATED_FILE = DATA_DIR / "last_updated.json"
+LAST_UPDATED_FILE = LOGS_DIR / "last_updated.json"
 _LAST_UPDATED_LOCK = threading.Lock()
 
 # Independent stamps for the three "refresh" actions in the Data Load menu.
 # They are separate from `markets` (which tracks the price/indicator loads) so
 # refreshing one list never makes another look refreshed.
 REFRESH_KEYS = {
-    "index_us": "S&P 500 index list",
+    "index_us": "SNP 500 index list",
     "index_india": "NIFTY 500 index list",
-    "fno_india": "F&O India list",
+    "fno_india": "FNO India list",
+    "nifty200_list": "NIFTY 200 list",
 }
 # File each refresh action writes. Used to seed a stamp for data that was
 # generated before the stamps existed, so the buttons never show "never".
 REFRESH_FILES = {
-    "index_us": DATA_DIR / "tickers_us.json",
-    "index_india": DATA_DIR / "tickers_in.json",
-    "fno_india": DATA_DIR / "ticker_in_fno.json",
+    "index_us": DATA_DIR / "SNP 500.json",
+    "index_india": DATA_DIR / "NIFTY 500.json",
+    "fno_india": DATA_DIR / "FNO INDIA.json",
+    "nifty200_list": DATA_DIR / "NIFTY 200.json",
 }
 
 
@@ -550,7 +561,7 @@ def update_prices(market: str, symbols: list[str], force: bool = False,
             if done % 25 == 0 or done == len(jobs):
                 log.info("  %d/%d done", done, len(jobs))
     if results:
-        bad = cfg["prices"].parent / f"fetch_errors_{market}.json"
+        bad = ERROR_DIR / f"fetch_errors_{market}.json"
         bad.write_text(json.dumps(results, indent=2))
         log.warning("[%s] Step 2: %d ticker(s) failed price download — see %s",
                     cfg["label"], len(results), bad)
@@ -686,6 +697,20 @@ def premium_zone(df: pd.DataFrame) -> float | None:
         log.debug("premium zone failed: %s", exc)
         return None
 
+def zone_scores(df: pd.DataFrame) -> tuple[float | None, float | None]:
+    """Both Smart Money zone scores from a single band pass.
+
+    ``discount_zone`` and ``premium_zone`` each run the full band computation,
+    which dominates Step 3. The scan needs both for the same frame, so this
+    computes the bands once instead of twice.
+    """
+    try:
+        return smart_money.zone_scores(df)
+    except Exception as exc:  # an indicator bug must not fail the ticker
+        log.debug("zone scores failed: %s", exc)
+        return None, None
+
+
 def process_ticker(symbol: str, detail: dict, prices_dir: Path) -> dict | None:
     p = prices_dir / f"{symbol}.parquet"
     if not p.exists():
@@ -710,8 +735,7 @@ def process_ticker(symbol: str, detail: dict, prices_dir: Path) -> dict | None:
     macd_line, macd_sig, macd_hist = macd(close)
     a = atr(high, low, close)
     ob = obv_last(close, vol)
-    dz = discount_zone(df)
-    pz = premium_zone(df)
+    dz, pz = zone_scores(df)
     adx14 = adx(high, low, close)
     rv = rvol(vol)
 
@@ -832,7 +856,7 @@ def refresh_main():
     """Step 1_Refresh_Index_list: delete + rebuild the cached index files."""
     ap = argparse.ArgumentParser(
         description="Step 1_Refresh_Index_list - rebuild the index membership "
-                    "file (tickers_*_detail.json).",
+                    "file (SNP 500.json / NIFTY 500.json).",
         epilog="Examples:\n"
                "  pixi run refresh_market_index_list\n"
                "  pixi run refresh_market_index_list --usa\n"
@@ -876,9 +900,9 @@ def main():
                "  pixi run update-data --usa --force --interval 1d\n"
                "\n"
                "Default is incremental: bars since each market's stamp in\n"
-               "data/last_updated.json are appended to the existing parquet\n"
-               "files. --force is the only mode that re-downloads the full\n"
-               "2000-onward history.\n",
+               "data/logs/last_updated.json are appended to the existing\n"
+               "parquet files. --force is the only mode that re-downloads the\n"
+               "full 2000-onward history.\n",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--force", action="store_true",

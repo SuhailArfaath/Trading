@@ -63,15 +63,15 @@
 
     /* splash animations (define --animate-* to get animate-* utilities) */
     --animate-gold-breathe: gold-breathe 6s ease-in-out infinite;
-    --animate-logo-appear: logo-appear .5s ease-out both;
+    --animate-logo-appear: logo-appear .25s ease-out both;
     --animate-logo-glow: logo-glow 3.6s ease-in-out .5s infinite;
-    --animate-pre-splash-logo: pre-splash-logo 1.8s cubic-bezier(.2,.7,.25,1) forwards;
+    --animate-pre-splash-logo: pre-splash-logo .9s cubic-bezier(.2,.7,.25,1) forwards;
     --animate-beam: beam-travel 1s linear infinite;
     --animate-drift: drift 4s ease-in-out infinite;
-    --animate-splash-fade: splash-fade 1.2s linear forwards;
+    --animate-splash-fade: splash-fade .6s linear forwards;
     /* easeOutQuad: decelerates gently with no long flat tail, so the motion
        never looks like it stalls mid-way */
-    --animate-splash-zoom: splash-zoom 3s cubic-bezier(.25,.46,.45,.94) both;
+    --animate-splash-zoom: splash-zoom 1.5s cubic-bezier(.25,.46,.45,.94) both;
     --animate-ripple: ripple 3.6s cubic-bezier(.25,.46,.45,.94) infinite both;
     /* close-button ripple: grows well past the button's own box */
     --animate-close-ripple: close-ripple 2.4s cubic-bezier(.25,.46,.45,.94) infinite both;
@@ -118,8 +118,62 @@
     @keyframes splash-fade  { to { opacity:0; } }
   }
 
+  .intraday-live-sweep::before {
+    content: "";
+    position: absolute;
+    z-index: 0;
+    inset-block: 0;
+    left: 0;
+    width: 55%;
+    pointer-events: none;
+    border-radius: inherit;
+    background: linear-gradient(90deg, transparent, rgba(255,35,35,.18) 30%,
+      rgba(255,50,50,.78) 50%, rgba(255,35,35,.18) 70%, transparent);
+    box-shadow: 0 0 18px rgba(255,35,35,.9);
+    animation: beam-travel 1.8s linear infinite;
+  }
+
   .pre-splash-logo {
     transform: translate(-50%, calc(-50% - 50vh + 75px)) scale(1.5);
+  }
+
+  /* Backend status banner: pinned to the bottom of the viewport, above the
+     table. The sweep is a transform-only animation, so it stays on the
+     compositor instead of repainting the bar every frame. */
+  .backend-banner {
+    position: fixed;
+    inset-inline: 0;
+    bottom: 0;
+    z-index: 60;
+    overflow: hidden;
+    padding: 10px 16px;
+    text-align: center;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: .02em;
+    color: #1a1400;
+    background: #ffcc00;
+    border-top: 2px solid #1a1400;
+    box-shadow: 0 -6px 24px rgba(255, 204, 0, .35);
+  }
+  .backend-banner::before {
+    content: "";
+    position: absolute;
+    inset-block: 0;
+    left: 0;
+    width: 45%;
+    pointer-events: none;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .85) 50%, transparent);
+    animation: beam-travel 1.6s linear infinite;
+  }
+  .backend-banner-text { position: relative; z-index: 1; }
+  /* Recovery flash: same bar, green, sweep still running, then it unmounts. */
+  .backend-banner-ok {
+    color: #04140a;
+    background: #00cc44;
+    border-top-color: #04140a;
+    box-shadow: 0 -6px 24px rgba(0, 204, 68, .35);
   }
 
   /* Light theme. Every Tailwind colour utility reads these tokens through
@@ -280,6 +334,20 @@
   .rsi-bar > i { display: block; height: 100%; }
   .rsi-cell > b { font-weight: 600; font-variant-numeric: tabular-nums; }
 
+  /* Signal cell: one column carries the EMA5/VWAP crossover state. The badge
+     fills the cell so the direction reads as a colour block, not just text. */
+  .signal-cell {
+    display: block;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: .04em;
+    text-align: center;
+  }
+  .signal-buy { background: #00cc44; color: #04140a; }
+  .signal-sell { background: #ef4444; color: #ffffff; }
+
   /* ---- market tabs (header) -------------------------------------------- */
   /* Same height as the other header buttons (Data Load, Columns, ...) and a
      bright glow on hover. The glow uses the accent token, so it stays visible
@@ -325,6 +393,13 @@
       0 0 0 2px var(--color-glow),
       0 0 14px 3px color-mix(in oklab, var(--color-glow) 60%, transparent),
       inset 0 0 12px color-mix(in oklab, var(--color-glow) 25%, transparent);
+  }
+  .market-tab.intraday-live-sweep {
+    border-color: #ef4444 !important;
+    box-shadow:
+      0 0 0 2px rgba(239, 68, 68, .8),
+      0 0 18px 5px rgba(239, 68, 68, .8),
+      inset 0 0 16px rgba(239, 68, 68, .28) !important;
   }
   @media (max-width: 1400px) {
     .app-header { height: auto; min-height: 72px; flex-wrap: wrap; gap: 4px 12px; }
@@ -527,6 +602,74 @@ async function readJson(res) {
   }
 }
 
+/* ================================================================ backend status */
+
+// How often the UI asks the backend whether it is alive. Short enough that a
+// restart is noticed within a couple of seconds, long enough to be free.
+const BACKEND_POLL_MS = 3000;
+// How long "Backend Online" stays on screen after a reconnect before the bar
+// closes itself.
+const BACKEND_ONLINE_MS = 2500;
+
+// Polls /api/health and reports the connection state. `online` starts as null
+// (unknown) so the banner does not flash on the very first paint.
+function useBackendStatus() {
+  const [online, setOnline] = useState(null);
+  const [recovered, setRecovered] = useState(false);
+  const wasOffline = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    let timer = null;
+    let onlineTimer = null;
+
+    const poll = async () => {
+      let ok = false;
+      try {
+        const response = await fetch('/api/health', { cache: 'no-store' });
+        ok = response.ok;
+      } catch {
+        ok = false;
+      }
+      if (!active) return;
+      setOnline(ok);
+      if (!ok) {
+        wasOffline.current = true;
+        setRecovered(false);
+        if (onlineTimer) { clearTimeout(onlineTimer); onlineTimer = null; }
+      } else if (wasOffline.current) {
+        // Only celebrate a real recovery, not the first successful poll.
+        wasOffline.current = false;
+        setRecovered(true);
+        onlineTimer = setTimeout(() => { if (active) setRecovered(false); }, BACKEND_ONLINE_MS);
+      }
+      timer = setTimeout(poll, BACKEND_POLL_MS);
+    };
+
+    poll();
+    return () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+      if (onlineTimer) clearTimeout(onlineTimer);
+    };
+  }, []);
+
+  return { online, recovered };
+}
+
+function BackendBanner({ online, recovered }) {
+  if (online === null) return null;
+  if (online && !recovered) return null;
+  const ok = online === true;
+  return h('div', {
+    className: 'backend-banner' + (ok ? ' backend-banner-ok' : ''),
+    role: 'status',
+    'aria-live': 'polite',
+  }, h('span', { className: 'backend-banner-text' },
+    ok ? 'Backend Online'
+       : 'Backend Disconnected - Run "pixi run ui" in VS Code Terminal'));
+}
+
 /* ================================================================ splash */
 // Glowing gold diamonds, scattered once, drifting softly (pure CSS animation).
 // Kept to a modest count with a single shadow: every extra shadowed element
@@ -686,7 +829,7 @@ function PreSplash({ splashFinished, onComplete }) {
     const timer = setTimeout(() => {
       setParked(true);
       if (onComplete) onComplete();
-    }, 1800);
+    }, 900);
     return () => clearTimeout(timer);
   }, []);
   if (splashFinished) return null;
@@ -704,8 +847,8 @@ function PreSplash({ splashFinished, onComplete }) {
     }));
 }
 
-// Full-screen gold overlay. At 3200ms it starts fading and releases the app
-// to build its table; the 1.2s fade completes at 4400ms.
+// Full-screen gold overlay. At 1600ms it starts fading and releases the app
+// to build its table; the .6s fade completes at 2200ms.
 function SplashScreen({ onDone, onFinished }) {
   const [leaving, setLeaving] = useState(false);
   const [gone, setGone] = useState(false);
@@ -713,11 +856,11 @@ function SplashScreen({ onDone, onFinished }) {
     const t1 = setTimeout(() => {
       setLeaving(true);
       if (onDone) onDone();
-    }, 3200);
+    }, 1600);
     const t2 = setTimeout(() => {
       setGone(true);
       if (onFinished) onFinished();
-    }, 4400);
+    }, 2200);
     return () => { clearTimeout(t1); clearTimeout(t2); };
   }, []);
   if (gone) return null;
@@ -779,12 +922,89 @@ const decFormatter = (dec) => (cell) => {
   return (v === null || v === undefined) ? '—' : Number(v).toFixed(dec);
 };
 
+// Percent formatter: 5 -> "5%", 5.24 -> "5.2%". Trailing zeros are dropped so
+// a whole number stays short, and the sign is kept for a falling day.
+const pctFormatter = (dec) => (cell) => {
+  const v = cell.getValue();
+  if (v === null || v === undefined || v === '') return '—';
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '—';
+  const text = n.toFixed(dec).replace(/\.?0+$/, '');
+  return text + '%';
+};
+
+// Signal cell: the EMA5/VWAP crossover state is a single value ("buy" or
+// "sell"), so one column carries it. Coloured so the direction reads at a
+// glance; an empty cell means no crossover yet.
+function signalFormatter(cell) {
+  const v = cell.getValue();
+  if (v !== 'buy' && v !== 'sell') return '';
+  const span = document.createElement('span');
+  span.className = 'signal-cell signal-' + v;
+  span.textContent = v;
+  return span;
+}
+
 /* ====================================================== column filters */
 // Every column gets a filter button in its header. Text columns filter by a
 // value checklist (select all / reset / search); numeric columns filter by a
 // min–max range with two number boxes and a dual-handle slider.
-const NUMERIC_KINDS = ['num', 'int', 'rsi'];
+const NUMERIC_KINDS = ['num', 'int', 'rsi', 'pct'];
 const isNumericCol = (c) => NUMERIC_KINDS.includes(c.kind);
+
+// Column filters are owned by App (one set per market tab) and persisted, so a
+// live data refresh — which replaces the rows every minute — cannot wipe them.
+const EMPTY_FILTERS = {};
+const FILTERS_KEY = 'trading.columnFilters.v1';
+
+// Only well-formed entries survive a round-trip through localStorage.
+function sanitizeFilters(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return EMPTY_FILTERS;
+  const out = {};
+  for (const [field, f] of Object.entries(raw)) {
+    if (!f || typeof f !== 'object') continue;
+    if (f.kind === 'set' && Array.isArray(f.values)) {
+      const values = f.values.filter(v => typeof v === 'string');
+      if (values.length) out[field] = { kind: 'set', values };
+    } else if (f.kind === 'range' &&
+               Number.isFinite(Number(f.min)) && Number.isFinite(Number(f.max))) {
+      out[field] = { kind: 'range', min: Number(f.min), max: Number(f.max) };
+    }
+  }
+  return out;
+}
+
+// Sort state is owned by App (one per market tab) and persisted, so it
+// survives a page refresh and a live data swap. Shape: [{field, dir}].
+const EMPTY_SORT = [];
+const SORT_KEY = 'trading.columnSort.v1';
+
+function sanitizeSort(raw) {
+  if (!Array.isArray(raw)) return EMPTY_SORT;
+  return raw
+    .filter(s => s && typeof s.field === 'string' && (s.dir === 'asc' || s.dir === 'desc'))
+    .map(s => ({ field: s.field, dir: s.dir }));
+}
+
+function loadSort() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SORT_KEY) || 'null');
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out = {};
+    for (const [tab, sort] of Object.entries(raw)) out[tab] = sanitizeSort(sort);
+    return out;
+  } catch { return {}; }
+}
+
+function loadFilters() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(FILTERS_KEY) || 'null');
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {};
+    const out = {};
+    for (const [tab, f] of Object.entries(saved)) out[tab] = sanitizeFilters(f);
+    return out;
+  } catch { return {}; }
+}
 
 // Distinct values (with row counts) for a text column, sorted naturally.
 function distinctValues(objects, field) {
@@ -1033,6 +1253,8 @@ function toColumnDefs(columns, openRef) {
       titleFormatter: makeTitleFormatter(c.key, label, openRef),
     };
     if (c.kind === 'rsi') def.formatter = rsiFormatter;
+    else if (c.kind === 'signal') def.formatter = signalFormatter;
+    else if (c.kind === 'pct') def.formatter = pctFormatter(c.dec === undefined ? 1 : c.dec);
     else if (c.dec !== undefined && c.kind !== 'text') def.formatter = decFormatter(c.dec);
     return def;
   });
@@ -1077,12 +1299,22 @@ function orderColumnDefs(defs, order) {
   return out;
 }
 
-function DataTable({ columns, rows, prefs, onPrefsChange, epoch, filterReset, onRowClick }) {
+// Tabulator resolves a sorter object by `column`, not `field`.
+const toSorters = (sort) => (sort || []).map(s => ({ column: s.field, dir: s.dir }));
+
+function DataTable({ columns, rows, prefs, onPrefsChange, epoch,
+                     filters: filtersProp, onFiltersChange,
+                     sort: sortProp, onSortChange, onRowClick }) {
   const hostRef = useRef(null);
   const tableRef = useRef(null);
   const builtRef = useRef(false);
-  const rowsRef = useRef(rows);
-  rowsRef.current = rows;
+  // The table is built asynchronously (tableBuilt), so it must read the
+  // filtered rows through a ref — the closure would otherwise capture the
+  // unfiltered set and restored filters would not apply on first paint.
+  const filteredRowsRef = useRef(rows);
+  // Bumped once Tabulator finishes building, so effects that touch the DOM
+  // (header filter buttons) re-run against the real table.
+  const [built, setBuilt] = useState(0);
   // Read through refs so saved prefs never force a table rebuild.
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
@@ -1090,22 +1322,31 @@ function DataTable({ columns, rows, prefs, onPrefsChange, epoch, filterReset, on
   onPrefsChangeRef.current = onPrefsChange;
   const onRowClickRef = useRef(onRowClick);
   onRowClickRef.current = onRowClick;
+  // Sort is owned by App so it survives a live data swap and a page refresh.
+  const sort = sortProp || EMPTY_SORT;
+  const sortRef = useRef(sort);
+  sortRef.current = sort;
+  const onSortChangeRef = useRef(onSortChange);
+  onSortChangeRef.current = onSortChange;
+
+  // The API returns a fresh `columns` array on every poll, so array identity
+  // cannot drive the rebuild — that would destroy sort, scroll and the open
+  // filter popup once a minute while Live is on. Key on the column set instead.
+  const columnKey = useMemo(() => columns.map(c => c.key).join('|'), [columns]);
 
   // ---- per-column filters: { [field]: {kind:'set',values:[]} | {kind:'range',min,max} }
-  const [filters, setFilters] = useState({});
+  // Owned by App (per market tab) so a live data refresh cannot wipe them.
+  const filters = filtersProp || EMPTY_FILTERS;
+  const setFilters = (updater) => {
+    if (!onFiltersChange) return;
+    onFiltersChange(typeof updater === 'function' ? updater(filters) : updater);
+  };
   const [openFilter, setOpenFilter] = useState(null);   // { field, anchor }
   const openRef = useRef(null);
   openRef.current = (field, anchor) => setOpenFilter(f => (f && f.field === field) ? null : { field, anchor });
 
   // A new column set (market tab) invalidates every filter.
-  useEffect(() => { setFilters({}); setOpenFilter(null); }, [columns]);
-
-  // The header's "Clear filters" button bumps filterReset → drop every filter.
-  useEffect(() => {
-    if (filterReset === undefined) return;
-    setFilters({});
-    setOpenFilter(null);
-  }, [filterReset]);
+  useEffect(() => { setOpenFilter(null); }, [columnKey]);
 
   // Rows arrive as arrays (one per API row); filters work on keyed objects.
   const objects = useMemo(() => toRowObjects(columns, rows), [columns, rows]);
@@ -1126,6 +1367,7 @@ function DataTable({ columns, rows, prefs, onPrefsChange, epoch, filterReset, on
       return n >= f.min && n <= f.max;
     }));
   }, [objects, filters]);
+  filteredRowsRef.current = filteredRows;
 
   // Distinct values / bounds come from the rows before column filters are
   // applied, so a popup always lists every value in its column (the header
@@ -1138,16 +1380,17 @@ function DataTable({ columns, rows, prefs, onPrefsChange, epoch, filterReset, on
         : { options: distinctValues(objects, c.key) };
     }
     return meta;
-  }, [columns, objects]);
+  }, [columnKey, objects]);
 
   // Keep the header buttons' active state in sync with the filter state.
+  // `built` re-runs this once Tabulator has created the header buttons.
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
     host.querySelectorAll('.col-filter-btn').forEach(btn => {
       btn.classList.toggle('is-active', !!filters[btn.dataset.field]);
     });
-  }, [filters, columns]);
+  }, [filters, columnKey, built]);
 
   // Create the table once per column set (i.e. per market tab). Sorting,
   // resizing and column dragging are Tabulator features — no code needed.
@@ -1162,7 +1405,7 @@ function DataTable({ columns, rows, prefs, onPrefsChange, epoch, filterReset, on
     defs.forEach(d => { d.visible = !hidden.has(d.field); });
 
     const t = new Tabulator(el, {
-      data: toRowObjects(columns, rowsRef.current),
+      data: filteredRowsRef.current,
       columns: defs,
       layout: 'fitData',          // auto-fit each column to its widest content
       height: '100%',             // fill the flex box (Tabulator sizes itself)
@@ -1176,7 +1419,40 @@ function DataTable({ columns, rows, prefs, onPrefsChange, epoch, filterReset, on
     // setData before that hit internal nulls), so gate on tableBuilt.
     t.on('tableBuilt', () => {
       builtRef.current = true;
-      t.setData(toRowObjects(columns, rowsRef.current));  // rows may have moved on
+      t.setData(filteredRowsRef.current);  // rows may have moved on
+      // Restore the saved sort once the rows exist, so the table never stays
+      // in its default order after a reload. Tabulator resolves `column`
+      // (not `field`) in a sorter object.
+      if (sortRef.current.length) {
+        try { t.setSort(toSorters(sortRef.current)); } catch { /* column hidden */ }
+      }
+      setBuilt(n => n + 1);                // let the header sync see the buttons
+    });
+
+    // Persist the sort only when the user clicks a header. `dataSorted` also
+    // fires for programmatic restores, which would otherwise overwrite the
+    // saved sort with an empty list while the table is being rebuilt.
+    t.on('headerClick', () => {
+      if (!onSortChangeRef.current) return;
+      // The click's sort is applied after this handler returns.
+      setTimeout(() => {
+        if (!builtRef.current) return;
+        const next = (t.getSorters() || [])
+          .filter(s => s && typeof s.field === 'string' && s.field &&
+                       (s.dir === 'asc' || s.dir === 'desc'))
+          .map(s => ({ field: s.field, dir: s.dir }));
+        onSortChangeRef.current(next);
+      }, 0);
+    });
+
+    // Tabulator clears the sorters when the data is replaced. Re-apply the
+    // saved sort so a live refresh (or a filter change) keeps the order.
+    t.on('dataProcessed', () => {
+      if (!builtRef.current || !sortRef.current.length) return;
+      const current = (t.getSorters() || []).map(s => s.field + ':' + s.dir).join('|');
+      const wanted = sortRef.current.map(s => s.field + ':' + s.dir).join('|');
+      if (current === wanted) return;
+      try { t.setSort(toSorters(sortRef.current)); } catch { /* column hidden */ }
     });
 
     // Dragging a header reorders the columns → persist the new key order.
@@ -1202,7 +1478,7 @@ function DataTable({ columns, rows, prefs, onPrefsChange, epoch, filterReset, on
       tableRef.current = null;
       builtRef.current = false;
     };
-  }, [columns, epoch]);
+  }, [columnKey, epoch]);
 
   // Show/hide columns without rebuilding (keeps sort, widths and scroll).
   const hiddenKey = ((prefs && prefs.hidden) || []).join('|');
@@ -1214,7 +1490,7 @@ function DataTable({ columns, rows, prefs, onPrefsChange, epoch, filterReset, on
       if (hidden.has(c.key)) t.hideColumn(c.key);
       else t.showColumn(c.key);
     });
-  }, [hiddenKey, columns]);
+  }, [hiddenKey, columnKey]);
 
   // Reorder columns when the order changes from the Columns dropdown (header
   // drags already move the DOM themselves, so this is a no-op for them).
@@ -1233,7 +1509,7 @@ function DataTable({ columns, rows, prefs, onPrefsChange, epoch, filterReset, on
       if (!next) return;
       try { t.moveColumn(field, next, true); } catch { /* column hidden */ }
     });
-  }, [orderKey, columns]);
+  }, [orderKey, columnKey]);
 
   // Search + column filters only change the rows → swap data and keep sort
   // and column order.
@@ -1241,7 +1517,23 @@ function DataTable({ columns, rows, prefs, onPrefsChange, epoch, filterReset, on
     const t = tableRef.current;
     if (!t || !builtRef.current) return;   // tableBuilt handler pushes latest rows
     t.setData(filteredRows);
-  }, [filteredRows, columns]);
+    // setData keeps the current sorters, but re-apply the saved sort so a
+    // live refresh can never leave the table in a different order.
+    if (sortRef.current.length) {
+      try { t.setSort(toSorters(sortRef.current)); } catch { /* column hidden */ }
+    }
+  }, [filteredRows, columnKey]);
+
+  // A sort restored from storage (or changed elsewhere) is applied without a
+  // rebuild, so scroll position and the open filter popup survive.
+  const sortKey = sort.map(s => s.field + ':' + s.dir).join('|');
+  useEffect(() => {
+    const t = tableRef.current;
+    if (!t || !builtRef.current) return;
+    const current = (t.getSorters() || []).map(s => s.field + ':' + s.dir).join('|');
+    if (current === sortKey) return;
+    try { t.setSort(toSorters(sort)); } catch { /* column hidden */ }
+  }, [sortKey, columnKey]);
 
   // ---- popup for the column whose filter button was clicked
   const openCol = openFilter ? columns.find(c => c.key === openFilter.field) : null;
@@ -2546,7 +2838,8 @@ function condText(c) {
 function ChartModal({ symbol, market, currency, dark, active, setActive,
                       initialInterval, live, liveRefreshVersion,
                       onClose, onSymbolChange }) {
-  const intraday = market === 'nifty200';
+  // Any universe key (a ticker list in data/) charts intraday bars.
+  const intraday = market !== 'us' && market !== 'india';
   const boxRef = useRef(null);
   const chartRef = useRef(null);
   const menuRef = useRef(null);
@@ -3634,7 +3927,8 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
 function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
                     intradayWorkersReady, intradayLive, onToggleIntradayLive,
                     showIntradayWelcome, intradayError, onCloseIntradayWelcome,
-                    intradayRefreshedAt, showMarketWelcome, onCloseMarketWelcome }) {
+                    intradayRefreshedAt, showMarketWelcome, onCloseMarketWelcome,
+                    intradayUniverse, intradayUniverses }) {
   const [open, setOpen] = useState(false);
   // Jobs are tracked per key so the S&P 500 and NIFTY 500 incremental loads
   // can run at the same time without disabling each other.
@@ -3648,6 +3942,7 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
   // generated them resumes at the right step.
   const [fnoStatus, setFnoStatus] = useState({
     fno_list_ready: false, intraday_cache_ready: false, markets: {},
+    universes: {},
   });
   const [marketStatuses, setMarketStatuses] = useState({});
   const [refreshStamps, setRefreshStamps] = useState({});
@@ -3656,7 +3951,7 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
   const [now, setNow] = useState(() => Date.now());
   const boxRef = useRef(null);
 
-  // Pull the per-market run stamps from data/last_updated.json (via the API).
+  // Pull the per-market run stamps from data/logs/last_updated.json (via the API).
   const loadLastUpdated = async () => {
     try {
       const r = await fetch('/api/last-updated');
@@ -3673,16 +3968,20 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
 
   const loadFnoStatus = async () => {
     try {
-      const r = await fetch('/api/intraday/nifty200/status');
+      const r = await fetch('/api/intraday/status');
       const b = await readJson(r);
       if (!r.ok) throw new Error(b.error || ('HTTP ' + r.status));
       setFnoStatus({
         fno_list_ready: !!b.fno_list_ready,
         intraday_cache_ready: !!b.intraday_cache_ready,
         markets: b.markets && typeof b.markets === 'object' ? b.markets : {},
+        universes: b.universes && typeof b.universes === 'object' ? b.universes : {},
       });
     } catch {
-      setFnoStatus({ fno_list_ready: false, intraday_cache_ready: false, markets: {} });
+      setFnoStatus({
+        fno_list_ready: false, intraday_cache_ready: false, markets: {},
+        universes: {},
+      });
     }
   };
 
@@ -3808,17 +4107,38 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
       if (!response.ok || !body.ok) {
         throw new Error(body.error || body.log || ('HTTP ' + response.status));
       }
-      const tableResponse = await fetch('/api/intraday/nifty200/cache?interval=1m');
-      const tableBody = await readJson(tableResponse);
-      if (!tableResponse.ok) {
-        throw new Error(tableBody.error || ('HTTP ' + tableResponse.status));
-      }
-      onIntradayData(tableBody);
-      onIntradayError(null);
+      // Refreshing the F&O list only rewrites the ticker list. Do not fetch the
+      // table here: that would create an empty cache for a universe the user
+      // has not loaded yet.
       setResult({ ok: true, log: body.log || 'F&O India list refreshed.' });
       setFnoPromptOpen(false);
     } catch (e) {
       setFnoPromptError(String(e.message || e));
+    } finally {
+      endJob('fno');
+      loadFnoStatus();
+    }
+  };
+
+  // Direct refresh, like the NIFTY 500 index-list button: no prompt, because
+  // the NIFTY 200 constituents come straight from NSE.
+  const runNifty200ListRefresh = async () => {
+    if (isBusy('fno')) return;
+    startJob('fno');
+    setResult(null);
+    try {
+      const response = await fetch(
+        '/api/refresh-nifty200-list?workers=' + encodeURIComponent(intradayWorkers),
+        { method: 'POST' });
+      const body = await readJson(response);
+      if (!response.ok || !body.ok) {
+        throw new Error(body.error || body.log || ('HTTP ' + response.status));
+      }
+      // Same as the F&O refresh: the list changed, the cache did not. Fetching
+      // the table here would create an empty cache for an unloaded universe.
+      setResult({ ok: true, log: body.log || 'NIFTY 200 list refreshed.' });
+    } catch (e) {
+      setResult({ ok: false, error: String(e.message || e) });
     } finally {
       endJob('fno');
       loadFnoStatus();
@@ -3886,10 +4206,15 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
     }
   };
 
+  // The incremental load always targets the index selected in the header.
   const runIntradayIncremental = async () => {
     if (isBusy('intraday')) return;
     if (!intradayWorkersReady) {
       setResult({ ok: false, error: 'Worker settings are still loading. Try again shortly.' });
+      return;
+    }
+    if (!intradayUniverse) {
+      setResult({ ok: false, error: 'Select an index first.' });
       return;
     }
     startJob('intraday');
@@ -3898,14 +4223,18 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
     const params = new URLSearchParams({
       interval: '1m',
       workers: String(intradayWorkers),
+      // The Incremental Load button always goes to Yahoo, even when the market
+      // is shut; only the Live poll honours the session-hours gate.
+      force: 'true',
     });
     try {
       const job = await pollProgressJob(
-        '/api/intraday/nifty200/jobs?' + params.toString(),
+        '/api/intraday/' + encodeURIComponent(intradayUniverse) + '/jobs?' +
+          params.toString(),
         value => setJobProgress('intraday', value));
       if (!job.data) throw new Error('The intraday update returned no market data.');
       onIntradayData(job.data);
-      setResult({ ok: true, log: job.log || 'Intraday NIFTY 200 data updated.' });
+      setResult({ ok: true, log: job.log || 'Intraday data updated.' });
     } catch (e) {
       const message = String(e.message || e);
       setResult({ ok: false, error: message });
@@ -4063,38 +4392,51 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
 
   // `withEffects` is true only inside the first-run prompt: the Data Load menu
   // keeps the plain button styling used by the S&P 500 / NIFTY 500 sections.
+  // The section follows the index selected in the header, so its readiness and
+  // its incremental load always describe that one universe.
   const renderIntradayFnoSection = (withEffects) => {
-    const listReady = fnoStatus.fno_list_ready;
-    const cacheReady = fnoStatus.intraday_cache_ready;
+    const universe = intradayUniverse || '';
+    const status = (fnoStatus.universes && fnoStatus.universes[universe]) || {};
+    const listReady = !!status.list_ready;
+    // Step 2 is done once the cache file exists; the list refresh creates it
+    // with an empty schema, and the incremental load fills it with bars.
+    const cacheReady = !!status.cache_ready;
     const allReady = listReady && cacheReady;
+    const isFno = universe === 'FNO INDIA';
     return h('div', {
       className: 'mt-1 flex flex-col gap-2 rounded-[10px] border-2 border-border ' +
                  'bg-surface/70 p-2',
     },
-      sectionHeader('Intraday-FNO', intradayRefreshedAt),
-      // ---- step 1: build the F&O ticker list (data/ticker_in_fno.json)
+      sectionHeader('Intraday' + (universe ? ' — ' + universe : ''), intradayRefreshedAt),
+      // ---- step 1: build the ticker list (data/<index>.json)
       refreshButton(
         'fno',
         withEffects
-          ? (listReady ? '✓ 1. Refresh FNO INDIA List' : '1. Refresh FNO INDIA List')
-          : 'Refresh FNO INDIA List',
-        refreshStamps.fno_india,
+          ? (listReady ? '✓ 1. Refresh ' + universe + ' List'
+                       : '1. Refresh ' + universe + ' List')
+          : 'Refresh ' + (universe || 'Index') + ' List',
+        isFno ? refreshStamps.fno_india : refreshStamps.nifty200_list,
         () => {
+          if (!isFno) {
+            runNifty200ListRefresh();
+            return;
+          }
           setFnoPromptError(null);
           setFnoPromptOpen(true);
         },
         listReady
-          ? 'The F&O ticker list is ready. Click to rebuild it.'
-          : 'Refresh the F&O ticker list from data/Bhav.csv.',
+          ? 'The ' + universe + ' ticker list is ready. Click to rebuild it.'
+          : 'Refresh the ' + universe + ' ticker list.',
         withEffects && listReady
           ? 'border-[#22c55e] bg-[#15803d] text-white hover:bg-[#16a34a]'
           : 'border-border bg-accent text-on-accent hover:bg-glow'),
-      // ---- step 2: download the intraday bars (data/tickers_in_fno.sqlite3).
-      // In the prompt it stays locked until the F&O list exists, because the
+      // ---- step 2: download the intraday bars (data/<index>.sqlite3).
+      // In the prompt it stays locked until the list exists, because the
       // intraday download needs the ticker list.
       incrementalButton(
         'intraday',
-        withEffects ? '2. Intrady-FNO-Incremental Load' : 'Intrady-FNO-Incremental Load',
+        withEffects ? '2. Intrady-' + universe + '-Incremental Load'
+                    : 'Intrady-' + (universe || 'Index') + '-Incremental Load',
         runIntradayIncremental, false,
         withEffects
           ? { beam: listReady && !cacheReady, done: cacheReady, locked: !listReady }
@@ -4108,15 +4450,15 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
          'You could enable this later from the Data Load menu when needed') : null,
       h('button', {
         type: 'button',
-        onClick: onToggleIntradayLive,
+        onClick: () => onToggleIntradayLive(),
         disabled: isBusy('intraday') || !intradayWorkersReady ||
                   (withEffects && !allReady),
         'aria-pressed': intradayLive,
         title: withEffects && !allReady
-          ? 'Load the F&O list and intraday data first.'
+          ? 'Load the ' + universe + ' list and intraday data first.'
           : intradayLive
             ? 'Live updates are on. Click to turn them off.'
-            : 'Turn on Live updates and refresh Intraday-FNO data now.',
+            : 'Turn on Live updates and refresh ' + universe + ' data now.',
         className: 'relative flex w-full items-center justify-between overflow-hidden ' +
                    'rounded-[8px] border-2 px-3 py-2 text-[14px] font-semibold ' +
                    'transition-colors disabled:cursor-not-allowed disabled:opacity-60 ' +
@@ -4135,7 +4477,8 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
             className: 'h-2.5 w-2.5 rounded-full ' +
                        (intradayLive ? 'animate-pulse bg-[#ef4444]' : 'bg-[#94a3b8]'),
           }),
-          withEffects ? '3. Intrady-FNO-Live' : 'Intrady-FNO-Live'),
+          withEffects ? '3. Intrady-' + universe + '-Live'
+                      : 'Intrady-' + (universe || 'Index') + '-Live'),
         h('span', {
           className: 'relative z-[1] rounded-full border border-white/30 px-2 py-0.5 text-[10px] ' +
                      (intradayLive ? 'bg-[#ef4444] text-white' : 'bg-black/20 text-white/70'),
@@ -4333,7 +4676,9 @@ function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
                   intradayWorkersReady, onIntradayData, onIntradayError,
                   onToggleIntradayLive, showIntradayWelcome,
                   onCloseIntradayWelcome, intradayRefreshedAt,
-                  showMarketWelcome, onCloseMarketWelcome }) {
+                  showMarketWelcome, onCloseMarketWelcome,
+                  intradayUniverse, intradayUniverses, onIntradayUniverseChange,
+                  intradayMarketClosed }) {
   // Market tabs: sized to fill the header bar, with a bright glow on hover.
   // The glow colour is a token so it reads well on both themes.
   const selectedMarketCount = Object.keys(markets).filter(key => markets[key]).length;
@@ -4373,30 +4718,51 @@ function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
   },
     // ---- left: market tabs
     h('div', { className: 'app-header-tabs flex h-full min-w-0 flex-1 items-center gap-3 py-2' },
-      tab('us', 'bg-[#1e3a5f]', 'USA — S&P 500'),
-      tab('india', 'bg-[#1a3d1a]', 'INDIA — NIFTY 500'),
+      tab('us', 'bg-[#1e3a5f]', 'S&P 500'),
+      tab('india', 'bg-[#1a3d1a]', 'NIFTY 500'),
       h('div', {
-        className: 'market-tab flex items-center gap-2 whitespace-nowrap rounded-lg ' +
+        className: 'market-tab relative flex items-center gap-2 whitespace-nowrap rounded-lg ' +
                    'bg-[#1a3d1a] px-3 py-1.5 transition-all duration-150 ' +
-                   (activeTab === 'nifty200' ? 'is-active' : ''),
+                   (activeTab === 'nifty200' ? 'is-active' : '') +
+                   (intradayLive
+                     ? ' intraday-live-sweep overflow-hidden border-2 border-[#ef4444] ' +
+                       'shadow-[0_0_14px_rgba(239,68,68,.8)]'
+                     : ''),
       },
         h('input', {
           type: 'checkbox',
           checked: markets.intraday,
           disabled: markets.intraday && selectedMarketCount === 1,
           onChange: e => onMarketSelectionChange('intraday', e.target.checked),
-          'aria-label': 'Enable Intraday-FNO market tab',
-          className: 'h-4 w-4 cursor-pointer accent-[#00cc44] disabled:cursor-not-allowed',
+          'aria-label': 'Enable Intraday market tab',
+          className: 'relative z-[1] h-4 w-4 cursor-pointer accent-[#00cc44] disabled:cursor-not-allowed',
         }),
         h('button', {
           type: 'button',
           onClick: () => onTab('nifty200'),
           disabled: !markets.intraday,
           'aria-current': activeTab === 'nifty200' ? 'page' : undefined,
-          className: 'whitespace-nowrap text-[12px] font-bold text-white disabled:cursor-not-allowed',
-        }, 'Intraday-FNO'),
+          className: 'relative z-[1] whitespace-nowrap text-[12px] font-bold text-white disabled:cursor-not-allowed',
+        }, 'Intraday'),
         activeTab === 'nifty200' ? h('label', {
-          className: 'flex cursor-pointer items-center gap-1 border-l border-white/40 pl-2 ' +
+          className: 'relative z-[1] flex cursor-pointer items-center gap-1 border-l border-white/40 pl-2 ' +
+                     'text-[11px] font-semibold text-white',
+          title: 'Index shown in the Intraday table',
+        },
+          h('select', {
+            value: intradayUniverse || '',
+            onChange: e => onIntradayUniverseChange(e.target.value),
+            'aria-label': 'Index',
+            className: 'max-w-[130px] cursor-pointer rounded-[5px] border border-white/40 ' +
+                       'bg-[#0f2a14] px-1.5 py-0.5 text-[11px] font-semibold text-white ' +
+                       'focus:outline-none',
+          },
+            intradayUniverses.length
+              ? intradayUniverses.map(item =>
+                  h('option', { key: item.key, value: item.key }, item.label))
+              : h('option', { value: '' }, 'Index'))) : null,
+        activeTab === 'nifty200' ? h('label', {
+          className: 'relative z-[1] flex cursor-pointer items-center gap-1 border-l border-white/40 pl-2 ' +
                      'text-[11px] font-semibold text-white',
         },
           h('input', {
@@ -4408,10 +4774,14 @@ function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
           }),
           'Live') : null,
         activeTab === 'nifty200' && intradayLive ? h('span', {
-          title: 'Live intraday updates are active',
-          'aria-label': 'Live recording',
-          className: 'h-3 w-3 shrink-0 rounded-full border border-white/50 bg-[#ef4444] ' +
-                     'shadow-[0_0_8px_rgba(239,68,68,.9)] animate-pulse',
+          title: intradayMarketClosed
+            ? 'NSE is closed — Live is serving the cached table and will resume downloading at 09:15 IST.'
+            : 'Live intraday updates are active',
+          'aria-label': intradayMarketClosed ? 'Market closed' : 'Live recording',
+          className: 'relative z-[1] h-3 w-3 shrink-0 rounded-full border border-white/50 ' +
+                     (intradayMarketClosed
+                       ? 'bg-[#94a3b8]'
+                       : 'bg-[#ef4444] shadow-[0_0_8px_rgba(239,68,68,.9)] animate-pulse'),
         }) : null)),
     // ---- right: search / theme / clear filters / column selector
     h('div', { className: 'app-header-controls flex shrink-0 items-center justify-end gap-2 whitespace-nowrap' },
@@ -4427,6 +4797,7 @@ function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
         className: 'theme-btn shrink-0 whitespace-nowrap rounded-[7px] border-2 border-border px-3 py-1.5 ' +
                    'text-[12px] font-semibold transition-colors',
       }, dark ? '☀ Light' : '☾ Dark'),
+      h(TimingLog, { universe: intradayUniverse }),
       h('label', {
         title: intradayCpuCount
           ? 'Use the selected number of parallel workers for daily downloads, scan processing, and intraday 1-minute updates (' +
@@ -4449,6 +4820,7 @@ function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
         intradayLive, onToggleIntradayLive, showIntradayWelcome, intradayError,
         onCloseIntradayWelcome, intradayRefreshedAt,
         showMarketWelcome, onCloseMarketWelcome,
+        intradayUniverse, intradayUniverses,
       }),
       h(ColumnSelector, {
         columns, prefs, onChange: onPrefsChange, onReset: onResetPrefs,
@@ -4460,6 +4832,234 @@ function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
       }, 'Clear filters')));
 }
 
+/* ============================================================ timing log */
+// "Log" button + bar chart of every intraday refresh: x = job start time,
+// y = seconds it took, with the duration above each bar and the worker count
+// below the axis. The rows are recorded by the backend
+// (data/logs/intraday_timings.json), so they survive a page reload and a
+// server restart.
+function TimingLog({ universe }) {
+  const [open, setOpen] = useState(false);
+  const [rows, setRows] = useState([]);
+  const [error, setError] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const boxRef = useRef(null);
+  const panelRef = useRef(null);
+
+  // The panel is wider than the button, so anchoring it to the button can push
+  // it off either edge of the viewport. Measure after opening and clamp it to
+  // the window instead of relying on a fixed left/right anchor.
+  useEffect(() => {
+    if (!open) return;
+    const place = () => {
+      const panel = panelRef.current;
+      const box = boxRef.current;
+      if (!panel || !box) return;
+      const margin = 8;
+      const width = Math.min(760, window.innerWidth - margin * 2);
+      const anchor = box.getBoundingClientRect();
+      const maxLeft = window.innerWidth - width - margin;
+      const left = Math.max(margin, Math.min(anchor.right - width, maxLeft));
+      panel.style.width = width + 'px';
+      panel.style.left = Math.round(left - anchor.left) + 'px';
+      panel.style.right = 'auto';
+    };
+    place();
+    window.addEventListener('resize', place);
+    return () => window.removeEventListener('resize', place);
+  }, [open, rows.length]);
+
+  const load = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const url = '/api/intraday/timings?limit=200' +
+        (universe ? '&universe=' + encodeURIComponent(universe) : '');
+      const response = await fetch(url);
+      const body = await readJson(response);
+      if (!response.ok) throw new Error(body.error || ('HTTP ' + response.status));
+      setRows(Array.isArray(body.timings) ? body.timings : []);
+    } catch (e) {
+      setError(String(e.message || e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => { if (open) load(); }, [open, universe]);
+
+  // Close on outside click / Escape.
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e) => { if (boxRef.current && !boxRef.current.contains(e.target)) setOpen(false); };
+    const onKey = (e) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('mousedown', onDoc);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDoc);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  const clear = async () => {
+    try {
+      const url = '/api/intraday/timings' +
+        (universe ? '?universe=' + encodeURIComponent(universe) : '');
+      const response = await fetch(url, { method: 'DELETE' });
+      const body = await readJson(response);
+      if (!response.ok) throw new Error(body.error || ('HTTP ' + response.status));
+      setRows([]);
+    } catch (e) {
+      setError(String(e.message || e));
+    }
+  };
+
+  const fmtTime = (iso) => {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    const p = (n) => String(n).padStart(2, '0');
+    return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  };
+
+  // ---- chart geometry
+  const W = 720, H = 320, PAD_L = 52, PAD_R = 16, PAD_T = 24, PAD_B = 84;
+  const plotW = W - PAD_L - PAD_R;
+  const plotH = H - PAD_T - PAD_B;
+  const maxSeconds = Math.max(1, ...rows.map(r => Number(r.seconds) || 0));
+  const niceMax = Math.ceil(maxSeconds / 5) * 5 || 5;
+  const slot = rows.length ? plotW / rows.length : plotW;
+  const barW = Math.max(3, Math.min(46, slot * 0.62));
+  const yTicks = [0, 0.25, 0.5, 0.75, 1].map(f => ({
+    value: niceMax * f,
+    y: PAD_T + plotH - plotH * f,
+  }));
+
+  const chart = rows.length ? h('svg', {
+    viewBox: '0 0 ' + W + ' ' + H,
+    className: 'h-auto w-full',
+    role: 'img',
+    'aria-label': 'Intraday refresh duration by start time',
+  },
+    // grid + y labels
+    yTicks.map(t => h('g', { key: 'y' + t.value },
+      h('line', {
+        x1: PAD_L, x2: W - PAD_R, y1: t.y, y2: t.y,
+        stroke: 'currentColor', strokeOpacity: 0.18, strokeWidth: 1,
+      }),
+      h('text', {
+        x: PAD_L - 8, y: t.y + 4, textAnchor: 'end',
+        className: 'fill-current text-[10px] opacity-70',
+      }, t.value.toFixed(0) + 's'))),
+    // bars
+    rows.map((r, i) => {
+      const seconds = Number(r.seconds) || 0;
+      const barH = Math.max(1, plotH * (seconds / niceMax));
+      const x = PAD_L + slot * i + (slot - barW) / 2;
+      const y = PAD_T + plotH - barH;
+      const cx = x + barW / 2;
+      // Thin the per-bar labels out when the bars get too narrow to read.
+      const labelled = rows.length <= 24 || i % Math.ceil(rows.length / 24) === 0;
+      return h('g', { key: 'b' + i },
+        h('rect', {
+          x, y, width: barW, height: barH, rx: 2,
+          fill: r.ok === false ? '#ef4444' : '#38bdf8',
+        },
+          h('title', null,
+            fmtTime(r.started_at) + ' · ' + seconds.toFixed(2) + 's · ' +
+            r.workers + ' workers')),
+        // duration above the bar
+        labelled ? h('text', {
+          x: cx, y: Math.max(PAD_T + 8, y - 4), textAnchor: 'middle',
+          className: 'fill-current text-[9px] font-semibold opacity-90',
+        }, (seconds < 10 ? seconds.toFixed(1) : seconds.toFixed(0)) + 's') : null,
+        // worker count just under the axis
+        labelled ? h('text', {
+          x: cx, y: PAD_T + plotH + 13, textAnchor: 'middle',
+          className: 'fill-current text-[9px] font-semibold opacity-80',
+        }, String(r.workers)) : null,
+        // start time below the worker row (thinned out when crowded)
+        labelled
+          ? h('text', {
+              x: cx, y: PAD_T + plotH + 30,
+              textAnchor: 'end',
+              transform: 'rotate(-45 ' + cx + ' ' + (PAD_T + plotH + 30) + ')',
+              className: 'fill-current text-[9px] opacity-70',
+            }, fmtTime(r.started_at))
+          : null);
+    }),
+    // axes
+    h('line', {
+      x1: PAD_L, x2: W - PAD_R, y1: PAD_T + plotH, y2: PAD_T + plotH,
+      stroke: 'currentColor', strokeOpacity: 0.5, strokeWidth: 1,
+    }),
+    h('text', {
+      x: PAD_L - 8, y: PAD_T - 10, textAnchor: 'end',
+      className: 'fill-current text-[10px] font-semibold opacity-80',
+    }, 'sec'),
+    h('text', {
+      x: PAD_L - 8, y: PAD_T + plotH + 13, textAnchor: 'end',
+      className: 'fill-current text-[10px] font-semibold opacity-80',
+    }, 'wrk'),
+    h('text', {
+      x: W - PAD_R, y: H - 6, textAnchor: 'end',
+      className: 'fill-current text-[10px] font-semibold opacity-80',
+    }, 'job start time')) : h('div', {
+      className: 'px-3 py-8 text-center text-[12px] text-muted',
+    }, loading ? 'Loading…' : 'No refreshes logged yet. Enable Live to record one.');
+
+  return h('div', { ref: boxRef, className: 'relative' },
+    h('button', {
+      type: 'button',
+      onClick: () => setOpen(o => !o),
+      title: 'Intraday refresh timings',
+      className: 'flex h-[34px] shrink-0 items-center gap-1.5 rounded-[7px] border-2 border-border ' +
+                 'bg-[#a78bfa] px-3 text-[12px] font-semibold text-[#04140a] transition-colors ' +
+                 'hover:bg-[#c4b5fd]',
+    }, 'Log', h('span', { className: 'text-[9px]' }, open ? '▲' : '▼')),
+    open ? h('div', {
+      ref: panelRef,
+      className: 'absolute top-full z-[200] mt-1 w-[760px] max-w-[calc(100vw-24px)] ' +
+                 'overflow-hidden rounded-[10px] border-2 border-border bg-surface ' +
+                 'shadow-[0_12px_32px_rgba(0,0,0,.45)]',
+    },
+      h('div', {
+        className: 'flex items-center justify-between gap-2 border-b-2 border-border px-3 py-2',
+      },
+        h('span', { className: 'text-[12px] font-bold text-accent' },
+          'Intraday refresh timings' + (universe ? ' — ' + universe : '')),
+        h('div', { className: 'flex items-center gap-2' },
+          h('button', {
+            type: 'button', onClick: load,
+            className: 'rounded-[6px] border border-border px-2 py-1 text-[11px] ' +
+                       'font-semibold text-ink hover:bg-line',
+          }, loading ? 'Loading…' : 'Refresh'),
+          h('button', {
+            type: 'button', onClick: clear,
+            className: 'rounded-[6px] border border-[#ef4444]/60 px-2 py-1 text-[11px] ' +
+                       'font-semibold text-[#ef4444] hover:bg-[#ef4444]/10',
+          }, 'Clear'))),
+      error ? h('div', {
+        role: 'alert',
+        className: 'border-b border-[#ef4444]/40 px-3 py-2 font-mono text-[11px] text-[#ef4444]',
+      }, error) : null,
+      h('div', { className: 'px-2 py-2 text-ink' }, chart),
+      rows.length ? h('div', {
+        className: 'max-h-[150px] overflow-auto border-t-2 border-border',
+      },
+        h('table', { className: 'w-full text-[11px]' },
+          h('thead', null, h('tr', { className: 'text-left text-muted' },
+            h('th', { className: 'px-3 py-1' }, 'Incr job start time'),
+            h('th', { className: 'px-3 py-1 text-right' }, 'Seconds'),
+            h('th', { className: 'px-3 py-1 text-right' }, 'Workers'))),
+          h('tbody', null, rows.slice().reverse().map((r, i) =>
+            h('tr', { key: 'r' + i, className: 'border-t border-hline' },
+              h('td', { className: 'px-3 py-1 font-mono' }, fmtTime(r.started_at)),
+              h('td', { className: 'px-3 py-1 text-right font-mono' },
+                Number(r.seconds).toFixed(2)),
+              h('td', { className: 'px-3 py-1 text-right font-mono' }, String(r.workers))))))) : null)
+      : null);
+}
+
 /* ================================================================== app */
 // Column layout prefs (order + hidden keys) per market tab, persisted in
 // localStorage so they survive a page refresh.
@@ -4467,6 +5067,7 @@ const PREFS_KEY = 'trading.tablePrefs.v1';
 const MARKET_SELECTION_KEY = 'trading.marketSelection.v1';
 const ACTIVE_INDICATORS_KEY = 'trading.activeIndicators.v1';
 const INTRADAY_WORKERS_KEY = 'trading.intradayWorkers.v1';
+const INTRADAY_UNIVERSE_KEY = 'trading.intradayUniverse.v1';
 const EMPTY_PREFS = { order: [], hidden: [] };
 
 function loadIntradayWorkers() {
@@ -4487,7 +5088,10 @@ function loadActiveIndicators() {
 }
 
 function loadMarketSelection() {
-  const fallback = { markets: { us: true, india: true, intraday: false }, activeTab: 'us' };
+  const fallback = {
+    markets: { us: true, india: true, intraday: false },
+    activeTab: 'us',
+  };
   try {
     const saved = JSON.parse(localStorage.getItem(MARKET_SELECTION_KEY) || 'null');
     if (!saved || typeof saved !== 'object' || !saved.markets) return fallback;
@@ -4497,11 +5101,19 @@ function loadMarketSelection() {
       intraday: saved.markets.intraday === true,
     };
     if (!markets.us && !markets.india && !markets.intraday) return fallback;
-    const activeTab = saved.activeTab === 'nifty200' && markets.intraday ? 'nifty200'
-      : markets[saved.activeTab] ? saved.activeTab
-        : markets.us ? 'us' : markets.india ? 'india' : 'nifty200';
+    const tabEnabled = (tab) => tab === 'nifty200' ? markets.intraday : markets[tab];
+    const activeTab = tabEnabled(saved.activeTab) ? saved.activeTab
+      : markets.us ? 'us' : markets.india ? 'india' : 'nifty200';
     return { markets, activeTab };
   } catch { return fallback; }
+}
+
+// The Intraday tab's selected index (a ticker-list file stem in data/).
+function loadIntradayUniverse() {
+  try {
+    const saved = localStorage.getItem(INTRADAY_UNIVERSE_KEY);
+    return typeof saved === 'string' && saved ? saved : null;
+  } catch { return null; }
 }
 
 function loadPrefs() {
@@ -4518,11 +5130,16 @@ function App() {
   const markets = marketSelection.markets;
   const [usData, setUsData] = useState(null);
   const [indiaData, setIndiaData] = useState(null);
+  // The Intraday tab shows one universe at a time. The selection is the ticker
+  // list's file stem in data/ (e.g. "NIFTY 200") and is persisted, so the tab
+  // reopens on the same index after a reload or a server restart.
+  const [intradayUniverse, setIntradayUniverse] = useState(loadIntradayUniverse);
+  const [intradayUniverses, setIntradayUniverses] = useState([]);
   const [nifty200Data, setNifty200Data] = useState(null);
   const [intradayInitialLoadDone, setIntradayInitialLoadDone] = useState(false);
   const [intradayWelcomeDismissed, setIntradayWelcomeDismissed] = useState(false);
   // Daily markets (USA / India) show the same first-run prompt when their
-  // table_*.parquet is missing. Dismissal is tracked per market.
+  // SNP 500.parquet / NIFTY 500.parquet is missing. Dismissal is tracked per market.
   const [marketWelcomeDismissed, setMarketWelcomeDismissed] = useState({});
   const [intradayLive, setIntradayLive] = useState(false);
   const [intradayWorkers, setIntradayWorkers] = useState(loadIntradayWorkers);
@@ -4530,6 +5147,9 @@ function App() {
   const [intradayCpuCount, setIntradayCpuCount] = useState(null);
   const [intradayWorkersReady, setIntradayWorkersReady] = useState(false);
   const [intradayError, setIntradayError] = useState(null);
+  // True while Live is on but the NSE session is shut: the server then serves
+  // the cache instead of downloading, so the UI says so rather than looking stuck.
+  const [intradayMarketClosed, setIntradayMarketClosed] = useState(false);
   const [intradayRefreshVersion, setIntradayRefreshVersion] = useState(0);
   const intradayRequestRef = useRef(false);
   const [loading, setLoading] = useState(true);
@@ -4539,13 +5159,18 @@ function App() {
   const [prefs, setPrefs] = useState(loadPrefs);
   const [activeIndicators, setActiveIndicators] = useState(loadActiveIndicators);
   const [epoch, setEpoch] = useState(0);   // bump to force a table rebuild
-  const [filterReset, setFilterReset] = useState(0);   // bump to clear column filters
+  // Column filters per market tab. Kept here (not in DataTable) so a live data
+  // refresh, which replaces the rows every minute, cannot reset them.
+  const [columnFilters, setColumnFilters] = useState(loadFilters);
+  // Sort per market tab, kept here for the same reason as the filters.
+  const [columnSort, setColumnSort] = useState(loadSort);
   const [chartSymbol, setChartSymbol] = useState(null);   // ticker shown in the chart modal
   const [preSplashDone, setPreSplashDone] = useState(false);
   const [splashFinished, setSplashFinished] = useState(false);
-  // The splash owns the first ~4s. Building the grid before it finishes makes
+  // The splash owns the first ~2s. Building the grid before it finishes makes
   // the splash zoom stutter, so the table waits for the splash to hand over.
   const [booted, setBooted] = useState(false);
+  const backend = useBackendStatus();
 
   // Persist on every change (order from header drags, hidden from the menu).
   useEffect(() => {
@@ -4566,6 +5191,16 @@ function App() {
     try { localStorage.setItem(INTRADAY_WORKERS_KEY, String(intradayWorkers)); }
     catch { /* quota / private mode */ }
   }, [intradayWorkers]);
+
+  useEffect(() => {
+    try { localStorage.setItem(FILTERS_KEY, JSON.stringify(columnFilters)); }
+    catch { /* quota / private mode */ }
+  }, [columnFilters]);
+
+  useEffect(() => {
+    try { localStorage.setItem(SORT_KEY, JSON.stringify(columnSort)); }
+    catch { /* quota / private mode */ }
+  }, [columnSort]);
 
   useEffect(() => {
     let active = true;
@@ -4597,16 +5232,28 @@ function App() {
     const activeMarket = current.activeTab === 'nifty200' ? 'intraday' : current.activeTab;
     return {
       markets: nextMarkets,
-      activeTab: nextMarkets[activeMarket]
-        ? current.activeTab : nextMarkets.us ? 'us' : nextMarkets.india ? 'india' : 'nifty200',
+      activeTab: nextMarkets[activeMarket] ? current.activeTab
+        : nextMarkets.us ? 'us' : nextMarkets.india ? 'india' : 'nifty200',
     };
   });
 
   const tabPrefs = prefs[activeTab] || EMPTY_PREFS;
+  const tabFilters = columnFilters[activeTab] || EMPTY_FILTERS;
+  const tabSort = columnSort[activeTab] || EMPTY_SORT;
 
   const updateTabPrefs = (patch) => setPrefs(p => ({
     ...p,
     [activeTab]: { ...EMPTY_PREFS, ...(p[activeTab] || {}), ...patch },
+  }));
+
+  const updateTabFilters = (next) => setColumnFilters(current => ({
+    ...current,
+    [activeTab]: next,
+  }));
+
+  const updateTabSort = (next) => setColumnSort(current => ({
+    ...current,
+    [activeTab]: sanitizeSort(next),
   }));
 
   const resetTabPrefs = () => {
@@ -4643,7 +5290,7 @@ function App() {
   }, [nifty200Data]);
 
   // First-run prompt for the daily tabs: shown when that market's
-  // table_*.parquet is missing (the API answered 404 "no data").
+  // SNP 500.parquet / NIFTY 500.parquet is missing (the API answered 404 "no data").
   const MARKET_WELCOME = {
     us: {
       title: 'USA-S&P 500',
@@ -4660,13 +5307,13 @@ function App() {
     if (activeTab !== 'us' && activeTab !== 'india') return null;
     if (marketWelcomeDismissed[activeTab]) return null;
     const marketData = activeTab === 'us' ? usData : indiaData;
-    if (marketData) return null;   // table_*.parquet exists
+    if (marketData) return null;   // the market's parquet table exists
     return { market: activeTab, ...MARKET_WELCOME[activeTab] };
   }, [activeTab, usData, indiaData, marketWelcomeDismissed]);
 
   useEffect(() => {
     (async () => {
-      // A market whose table_*.parquet is missing answers 404 "no data".
+      // A market whose parquet table is missing answers 404 "no data".
       // That is the first-run case, not an error: the tab shows its welcome
       // prompt instead, so only real failures surface in the error banner.
       const loadMarket = async (market) => {
@@ -4695,25 +5342,64 @@ function App() {
     })();
   }, []);
 
-  const loadNifty200 = async () => {
-    if (intradayRequestRef.current) return;
+  // The Index dropdown's options: every ticker list in data/, alphabetically.
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const response = await fetch('/api/intraday/universes');
+        const body = await readJson(response);
+        if (!response.ok) throw new Error(body.error || ('HTTP ' + response.status));
+        if (!active) return;
+        const list = Array.isArray(body.universes) ? body.universes : [];
+        setIntradayUniverses(list);
+        setIntradayUniverse(current => {
+          if (current && list.some(item => item.key === current)) return current;
+          const fallback = body.default && list.some(item => item.key === body.default)
+            ? body.default : (list[0] && list[0].key) || null;
+          return fallback;
+        });
+      } catch (e) {
+        if (active) setIntradayError(String(e.message || e));
+      }
+    })();
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    try {
+      if (intradayUniverse) {
+        localStorage.setItem(INTRADAY_UNIVERSE_KEY, intradayUniverse);
+      }
+    } catch { /* quota / private mode */ }
+  }, [intradayUniverse]);
+
+  const loadIntraday = async () => {
+    if (!intradayUniverse || intradayRequestRef.current) return;
     intradayRequestRef.current = true;
     setIntradayError(null);
+    const base = '/api/intraday/' + encodeURIComponent(intradayUniverse);
     try {
-      const cachedResponse = await fetch('/api/intraday/nifty200/cache?interval=1m');
+      const cachedResponse = await fetch(base + '/cache?interval=1m');
       const cachedBody = await readJson(cachedResponse);
-      if (!cachedResponse.ok) throw new Error(cachedBody.error || ('HTTP ' + cachedResponse.status));
+      if (!cachedResponse.ok) {
+        throw new Error(cachedBody.error || ('HTTP ' + cachedResponse.status));
+      }
       setNifty200Data(cachedBody);
 
       if (!intradayLive) return;
       const response = await fetch(
-        '/api/intraday/nifty200?interval=1m' +
-          '&workers=' + encodeURIComponent(intradayWorkers),
+        base + '?interval=1m&workers=' + encodeURIComponent(intradayWorkers),
         { method: 'POST' });
       const body = await readJson(response);
       if (!response.ok) throw new Error(body.error || ('HTTP ' + response.status));
-      setNifty200Data(body);
-      setIntradayRefreshVersion(version => version + 1);
+      // Outside NSE hours the server answers from the cache without touching
+      // Yahoo, so there is nothing new to render.
+      setIntradayMarketClosed(Boolean(body.market_closed));
+      if (!body.market_closed) {
+        setNifty200Data(body);
+        setIntradayRefreshVersion(version => version + 1);
+      }
     } catch (e) {
       setIntradayError(String(e.message || e));
     } finally {
@@ -4723,12 +5409,12 @@ function App() {
   };
 
   useEffect(() => {
-    if (activeTab !== 'nifty200' || !intradayWorkersReady) return;
-    loadNifty200();
+    if (activeTab !== 'nifty200' || !intradayWorkersReady || !intradayUniverse) return;
+    loadIntraday();
     if (!intradayLive) return;
-    const timer = setInterval(loadNifty200, 60 * 1000);
+    const timer = setInterval(loadIntraday, 60 * 1000);
     return () => clearInterval(timer);
-  }, [activeTab, intradayLive, intradayWorkers, intradayWorkersReady]);
+  }, [activeTab, intradayLive, intradayWorkers, intradayWorkersReady, intradayUniverse]);
 
   // Search filter only — Tabulator handles sorting itself (click a header).
   const filteredRows = useMemo(() => {
@@ -4750,8 +5436,10 @@ function App() {
     setSearch('');
     setChartSymbol(null);
   };
-  const toggleIntradayLive = () => {
-    const enabled = !intradayLive;
+  // Accepts the checkbox's new value so the <label> wrapper and the input
+  // cannot disagree about the resulting state.
+  const toggleIntradayLive = (next) => {
+    const enabled = typeof next === 'boolean' ? next : !intradayLive;
     setIntradayLive(enabled);
     if (enabled) {
       setMarketSelection(current => ({
@@ -4762,7 +5450,21 @@ function App() {
       setChartSymbol(null);
     }
   };
-  const clearFilters = () => { setSearch(''); setFilterReset(n => n + 1); };
+  // Switching the index reloads the table from that universe's SQLite cache.
+  const selectIntradayUniverse = (key) => {
+    if (!key || key === intradayUniverse) return;
+    setIntradayUniverse(key);
+    setNifty200Data(null);
+    setIntradayInitialLoadDone(false);
+    setIntradayError(null);
+    setSearch('');
+    setChartSymbol(null);
+  };
+  const clearFilters = () => {
+    setSearch('');
+    setColumnFilters(current => ({ ...current, [activeTab]: EMPTY_FILTERS }));
+    setColumnSort(current => ({ ...current, [activeTab]: EMPTY_SORT }));
+  };
 
   // Clicking a row opens the chart modal for that ticker.
   const openChart = (sym) => setChartSymbol(sym);
@@ -4778,15 +5480,20 @@ function App() {
       onDone: () => setBooted(true),
       onFinished: () => setSplashFinished(true),
     }) : null,
-    h('div', { className: 'flex h-screen flex-col overflow-hidden' },
+    h(BackendBanner, { online: backend.online, recovered: backend.recovered }),
+    h('div', {
+      className: 'flex h-screen flex-col overflow-hidden',
+      // Keep the last table row clear of the fixed status bar.
+      style: (backend.online === false || backend.recovered)
+        ? { paddingBottom: '42px' } : undefined,
+    },
       h(Header, {
         activeTab, markets, onMarketSelectionChange: updateMarketSelection,
         onTab: switchTab, onClear: clearFilters,
         search, onSearch: setSearch, dark, onToggleTheme: () => setDark(d => !d),
         columns: data ? data.columns : [],
         prefs: tabPrefs, onPrefsChange: updateTabPrefs, onResetPrefs: resetTabPrefs,
-        intradayLive, onIntradayLiveChange: setIntradayLive,
-        intradayWorkers, intradayMaxWorkers, intradayCpuCount,
+        intradayLive, onIntradayLiveChange: toggleIntradayLive,        intradayWorkers, intradayMaxWorkers, intradayCpuCount,
         onIntradayWorkersChange: setIntradayWorkers,
         intradayWorkersReady,
         intradayError, onIntradayData: setNifty200Data,
@@ -4797,6 +5504,9 @@ function App() {
         onCloseIntradayWelcome: () => setIntradayWelcomeDismissed(true),
         intradayRefreshedAt: nifty200Data && nifty200Data.refreshed_at
           ? nifty200Data.refreshed_at : null,
+        intradayUniverse, intradayUniverses,
+        onIntradayUniverseChange: selectIntradayUniverse,
+        intradayMarketClosed,
         showMarketWelcome: marketWelcome,
         onCloseMarketWelcome: () => setMarketWelcomeDismissed(
           current => ({ ...current, [activeTab]: true })),
@@ -4806,14 +5516,18 @@ function App() {
       data && booted
         ? h(DataTable, {
             columns: data.columns, rows: filteredRows,
-            prefs: tabPrefs, onPrefsChange: updateTabPrefs, epoch, filterReset,
+            prefs: tabPrefs, onPrefsChange: updateTabPrefs, epoch,
+            filters: tabFilters, onFiltersChange: updateTabFilters,
+            sort: tabSort, onSortChange: updateTabSort,
             onRowClick: openChart,
           })
         : null),
     chartSymbol
       ? h(ChartModal, {
           symbol: chartSymbol,
-          market: activeTab,
+          // The Intraday tab charts the selected universe, so the API receives
+          // that list's key instead of the generic tab name.
+          market: activeTab === 'nifty200' ? (intradayUniverse || 'nifty200') : activeTab,
           currency: (data && data.currency) || '',
           active: activeIndicators,
           setActive: setActiveIndicators,
