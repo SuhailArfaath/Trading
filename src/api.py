@@ -8,17 +8,25 @@ Run with:  pixi run ui   ->   http://localhost:8500
 Endpoints:
     GET  /                              -> Trading.html (the UI)
     GET  /api/health                    -> {"status": "ok"}
-    GET  /api/markets/{m}/scan          -> full scan table for one market
-    GET  /api/intraday/nifty200/config  -> CPU and Yahoo worker limits
-    POST /api/intraday/nifty200         -> refresh cached 1m bars + indicators
     GET  /api/last-updated              -> per-market load stamps, per-action refresh stamps
-    POST /api/refresh-index             -> run `pixi run refresh_market_index_list`
-    POST /api/refresh-fno-india         -> build Yahoo metadata for IDO/STO symbols in data/Bhav.csv
-    POST /api/update-data               -> run `pixi run update-data`
-    POST /api/update-data/jobs          -> start a progress-reporting update
-    GET  /api/update-data/jobs/{id}     -> read update progress/result
-    POST /api/intraday/nifty200/jobs    -> start a progress-reporting intraday update
+    GET  /api/indices                   -> every list in data/indices/
+    GET  /api/markets/{m}/scan          -> full scan table for one market or index
+    GET  /api/prices/{m}/{symbol}       -> OHLCV + indicators for one ticker's chart
+    GET  /api/strategies                -> registered indicator modules
+    GET  /api/strategies/{id}/apply     -> one indicator's overlay for one ticker
+    POST /api/load-indices/jobs         -> start a progress-reporting Load Indices
+    POST /api/update-data/jobs          -> start a progress-reporting daily update
+    GET  /api/update-data/jobs/{id}     -> read job progress/result
+    GET  /api/intraday/universes        -> intraday lists + cache readiness
+    GET  /api/intraday/status           -> readiness of every universe and daily market
+    GET  /api/intraday/nifty200/config  -> CPU and Yahoo worker limits
+    POST /api/intraday/{u}/jobs         -> start a progress-reporting intraday update
+    POST /api/intraday/{u}              -> refresh cached bars + indicators
+    GET  /api/intraday/{u}/cache        -> the cached table without hitting Yahoo
+    GET  /api/intraday/timings          -> per-phase timings for the Logs chart
+    DELETE /api/intraday/timings        -> clear the recorded timings
     GET  /logo.png                      -> the app logo
+    GET  /cdn/{name}                    -> locally cached frontend libraries
 """
 from __future__ import annotations
 
@@ -33,11 +41,7 @@ import sys
 import threading
 import time
 import uuid
-from concurrent.futures import (
-    ProcessPoolExecutor,
-    ThreadPoolExecutor,
-    as_completed,
-)
+from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -54,14 +58,17 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from get_data import (  # noqa: E402
-    MARKETS,
+    DB_DIR,
     REFRESH_KEYS,
     ROOT,
+    Load_Indices as load_indices_lists,
+    market_config,
+    market_keys,
     market_last_bar_date,
     read_market_last_updated,
     read_refresh_last_updated,
-    write_refresh_last_updated,
 )
+import storage  # noqa: E402
 from indicators import catalogue as indicator_catalogue  # noqa: E402
 from indicators import compute as indicator_compute  # noqa: E402
 
@@ -74,35 +81,73 @@ _UPDATE_JOBS: dict[str, dict] = {}
 _ACTIVE_UPDATE_JOBS: dict[str, str] = {}
 _PROGRESS_LINE = re.compile(r"PROGRESS:(\d+)/(\d+)")
 _UPDATE_TIMEOUT_SECONDS = 1800
-_DATA_DIR = ROOT / "data"
 # Run stamps and failure reports live under data/logs/, so a stray log file can
 # never be mistaken for a loadable cache.
-_LOGS_DIR = _DATA_DIR / "logs"
+_LOGS_DIR = ROOT / "data" / "logs"
+# Every tradable universe "Load Indices" writes. The Investment and Intraday
+# dropdowns are built from this folder, so a list appears in the UI as soon as
+# its JSON exists — no code change needed.
+_INDICES_DIR = ROOT / "data" / "indices"
 
-# Intraday universes are discovered from the ticker-list JSON files in data/.
-# Each list owns a same-named SQLite cache, so refreshing one universe never
-# touches another. The universe key is the file stem ("FNO INDIA", "NIFTY 200",
-# ...), which keeps the API stateless and lets a new list appear automatically.
+# Intraday universes are discovered from the ticker-list JSON files in
+# data/indices/. Each list owns a same-named SQLite cache under data/db/, so
+# refreshing one universe never touches another. The universe key is the file
+# stem ("FNO INDIA", "NIFTY 200", ...), which keeps the API stateless and lets
+# a new list appear automatically.
 _INTRADAY_LIST_SUFFIX = ".json"
-# Files in data/ that are not ticker lists. The daily index lists (SNP 500,
-# NIFTY 500) are membership files for the daily tabs, not intraday universes —
-# listing them here would offer them in the Index dropdown and, worse, make the
-# app create an empty <name>.sqlite3 cache for them.
+# Files in data/indices/ that are not intraday universes. Only the run-stamp
+# file is excluded: every index list is a valid intraday universe, so a JSON
+# that exists in data/indices/ is always offered in the Intraday dropdown.
 _NON_UNIVERSE_JSON = {
     "last_updated.json",
-    "SNP 500.json",
-    "NIFTY 500.json",
 }
+# The only lists offered in the Intraday dropdown, in this order. The other
+# indices (INDIA Indices, INDIA ETF's, Commodities, Cryptos, Currency) are
+# still loaded into data/indices/ and remain selectable in the Investment
+# dropdown — they are just not intraday universes.
+_INTRADAY_UNIVERSES = ("NIFTY 200", "NIFTY 500", "SNP 500")
 # The F&O universe is the default, so existing callers keep their behaviour.
 _DEFAULT_UNIVERSE = "FNO INDIA"
+# Lists that are intraday-only: offered in the Intraday dropdown but not in the
+# Investment one. NIFTY 200 is a trading universe, not an investment index.
+_INVESTMENT_EXCLUDED = {"NIFTY 200"}
+# Which daily market's bar database holds each intraday universe's official
+# closes. The daily bars are the only local source of Yahoo's official close,
+# which is what the table's % column must be measured against.
+#
+# Every universe resolves through `market_config()`, so a list the user just
+# selected gets its own daily bars without an entry here. The two legacy
+# markets keep their short keys because their scan databases are addressed
+# that way.
+_INTRADAY_DAILY_MARKET = {
+    "FNO INDIA": "india",
+    "NIFTY 200": "india",
+    "SNP 500": "us",
+    "NIFTY 500": "india",
+}
+# The reverse mapping: an indices key that is backed by a daily scan database.
+# The Investment dropdown lists every indices JSON, so these two names must
+# resolve to the scan table rather than to a plain ticker list.
+_DAILY_MARKET_BY_INDEX = {
+    "SNP 500": "us",
+    "NIFTY 500": "india",
+}
 
-_FNO_INDIA_DETAIL = _DATA_DIR / "FNO INDIA.json"
-_FNO_BHAVCOPY = _DATA_DIR / "Bhav.csv"
-_NIFTY200_DETAIL = _DATA_DIR / "NIFTY 200.json"
-_NIFTY200_NSE_URL = (
-    "https://archives.nseindia.com/content/indices/ind_nifty200list.csv"
-)
-_NSE_HEADERS = {"User-Agent": "Mozilla/5.0 (trading-scraper; research use)"}
+
+def _is_market(market: str | None) -> bool:
+    """True when `market` names a loadable daily market.
+
+    Covers the two original markets plus every index in data/indices/, so a
+    list the user just selected can be loaded without a code change.
+    """
+    if not market:
+        return False
+    try:
+        market_config(market)
+    except KeyError:
+        return False
+    return True
+
 _FNO_INDEX_YAHOO_SYMBOLS = {
     "BANKNIFTY": "^NSEBANK",
     "FINNIFTY": "NIFTY_FIN_SERVICE.NS",
@@ -127,9 +172,16 @@ def _intraday_download_lock(universe: str) -> threading.Lock:
             _INTRADAY_DOWNLOAD_LOCKS[universe] = lock
         return lock
 _INTRADAY_INTERVALS = {"1m", "2m", "5m"}
-# The table's ADX is always computed on 5-minute bars, whatever interval the
-# table itself is displaying.
-_ADX_INTERVAL = "5m"
+# Bumped whenever a column's derivation changes, so the Live reuse path cannot
+# keep serving rows computed by the previous methodology.
+#   v2: ADX, RVOL, MACD and Stoch RSI moved from intraday bars to daily candles.
+#   v3: added the intraday Distance column (EMA(5) - session VWAP).
+#   v4: % now uses the official close for both ends of the ratio.
+#   v5: Price is the official close, and daily indicators are rebuilt from the
+#       intraday cache instead of the gappy, partially-formed daily bars.
+#   v6: RVOL uses the official traded volume, not the 1-minute sum that misses
+#       the closing auction.
+_INDICATOR_VERSION = 6
 _INTRADAY_HISTORY_DAYS = 5
 _INDIA_ZONE = ZoneInfo("Asia/Kolkata")
 _INTRADAY_MAX_WORKERS = os.cpu_count() or 1
@@ -152,15 +204,29 @@ _INTRADAY_COLUMNS = [
     {"key": "symbol", "label": "Ticker", "kind": "text"},
     {"key": "name", "label": "Name", "kind": "text"},
     {"key": "sector", "label": "Sector", "kind": "text"},
-    {"key": "industry", "label": "Industry", "kind": "text"},
-    {"key": "price", "label": "Price (INR)", "kind": "num", "dec": 2},
-    {"key": "change_pct", "label": "%", "kind": "pct", "dec": 1},
-    {"key": "signal", "label": "Signal", "kind": "signal"},
+    {"key": "price", "label": "Price", "kind": "num", "dec": 2},
+    {"key": "change_pct", "label": "%", "kind": "pct", "dec": 2},
     {"key": "adx", "label": "ADX", "kind": "num", "dec": 2},
+    {"key": "distance", "label": "Distance", "kind": "num", "dec": 2},
     {"key": "rvol", "label": "RVOL", "kind": "num", "dec": 2},
     {"key": "macd", "label": "MACD", "kind": "num", "dec": 4},
     {"key": "stoch_rsi", "label": "S-RSI", "kind": "num", "dec": 2},
+    {"key": "signal", "label": "Signal", "kind": "signal"},
 ]
+
+
+def _intraday_columns(universe: str | None) -> list[dict]:
+    """The intraday table's columns, with the price label in its own currency.
+
+    The universe's currency is read from its indices JSON, so a US list shows
+    "Price (USD)" and an Indian one "Price (INR)".
+    """
+    currency = _universe_currency(universe)
+    return [
+        dict(column, label=f"Price ({currency})")
+        if column["key"] == "price" else column
+        for column in _INTRADAY_COLUMNS
+    ]
 
 
 @app.exception_handler(Exception)
@@ -177,18 +243,22 @@ async def _unhandled_error(request: Request, exc: Exception) -> JSONResponse:
 
 
 # (column key, label, kind, decimals) — mirrors the old Streamlit column_config.
-# kind: "text" | "num" | "int" | "bool" | "rsi"  (rsi renders as a 0-100 bar).
+# kind: "text" | "num" | "int" | "bool" | "rsi" | "pct"  (rsi renders as a 0-100 bar).
+# Order matters: it is the column order the grid renders. Price is followed by
+# the day's % change, and RVOL by MACD and S-RSI, matching the Intraday table.
 COL_SPECS = [
     ("symbol", "Ticker", "text", None),
     ("name", "Name", "text", None),
     ("sector", "Sector", "text", None),
     ("price", None, "num", 2),            # label gets the currency: "Price (USD)"
+    ("1D %", "%", "pct", 1),
     ("Discount Zone", "Discount Zone", "num", 1),
     ("Premium Zone", "Premium Zone", "num", 1),
     ("ADX", "ADX", "num", 1),
     ("RVOL", "RVOL", "num", 2),
+    ("MACD", "MACD", "num", 4),
+    ("S-RSI", "S-RSI", "num", 2),
     ("% off 52W high", "% off 52W high", "num", 1),
-    ("1D %", "1D %", "num", 2),
     ("5D %", "5D %", "num", 2),
     ("21D %", "21D %", "num", 2),
     ("YTD %", "YTD %", "num", 2),
@@ -203,8 +273,71 @@ COL_SPECS = [
     ("52W low", "52W low", "num", 2),
     ("21D support", "21D support", "num", 2),
     ("21D resistance", "21D resistance", "num", 2),
-    ("last bar", "As of", "text", None),
     ("bars", "Bars", "int", None),
+]
+
+# Yahoo Finance fundamentals, appended after the technical columns. Kept in a
+# separate list so the technical block above stays readable; `payload()` walks
+# both. `kind` drives the formatter: "money" is a large currency amount,
+# "pct" a 0-1 fraction rendered as a percentage, "ratio" a plain decimal.
+FUNDAMENTAL_COLUMNS = [
+    ("Market Cap", "Market Cap", "money", None),
+    ("Enterprise Value", "Enterprise Value", "money", None),
+    ("Trailing P/E", "Trailing P/E", "num", 2),
+    ("Forward P/E", "Forward P/E", "num", 2),
+    ("PEG Ratio", "PEG Ratio", "num", 2),
+    ("Price/Book", "Price/Book", "num", 2),
+    ("Price/Sales", "Price/Sales", "num", 2),
+    ("EV/Revenue", "EV/Revenue", "num", 2),
+    ("EV/EBITDA", "EV/EBITDA", "num", 2),
+    ("EPS (TTM)", "EPS (TTM)", "num", 2),
+    ("EPS (Forward)", "EPS (Forward)", "num", 2),
+    ("Dividend Rate", "Dividend Rate", "num", 2),
+    ("Dividend Yield", "Dividend Yield", "pct", 2),
+    ("Payout Ratio", "Payout Ratio", "pct", 1),
+    ("Beta", "Beta", "num", 2),
+    ("52W Change", "52W Change", "pct", 1),
+    ("Revenue", "Revenue", "money", None),
+    ("Revenue Growth", "Revenue Growth", "pct", 1),
+    ("Gross Profit", "Gross Profit", "money", None),
+    ("Gross Margin", "Gross Margin", "pct", 1),
+    ("Operating Margin", "Operating Margin", "pct", 1),
+    ("Profit Margin", "Profit Margin", "pct", 1),
+    ("EBITDA", "EBITDA", "money", None),
+    ("EBITDA Margin", "EBITDA Margin", "pct", 1),
+    ("Net Income", "Net Income", "money", None),
+    ("EPS Growth", "EPS Growth", "pct", 1),
+    ("Return on Assets", "Return on Assets", "pct", 1),
+    ("Return on Equity", "Return on Equity", "pct", 1),
+    ("Total Cash", "Total Cash", "money", None),
+    ("Total Debt", "Total Debt", "money", None),
+    ("Debt/Equity", "Debt/Equity", "num", 2),
+    ("Current Ratio", "Current Ratio", "num", 2),
+    ("Quick Ratio", "Quick Ratio", "num", 2),
+    ("Free Cash Flow", "Free Cash Flow", "money", None),
+    ("Operating Cash Flow", "Operating Cash Flow", "money", None),
+    ("Book Value", "Book Value", "num", 2),
+    ("Revenue/Share", "Revenue/Share", "num", 2),
+    ("Cash/Share", "Cash/Share", "num", 2),
+    ("Shares Outstanding", "Shares Outstanding", "int", None),
+    ("Float Shares", "Float Shares", "int", None),
+    ("Insiders Held", "Insiders Held", "pct", 2),
+    ("Institutions Held", "Institutions Held", "pct", 2),
+    ("Short Ratio", "Short Ratio", "num", 2),
+    ("Short % of Float", "Short % of Float", "pct", 2),
+    ("Avg Volume", "Avg Volume", "int", None),
+    ("Avg Volume (10D)", "Avg Volume (10D)", "int", None),
+    ("50D Average", "50D Average", "num", 2),
+    ("200D Average", "200D Average", "num", 2),
+    ("Analyst Rating", "Analyst Rating", "text", None),
+    ("Analyst Score", "Analyst Score", "num", 2),
+    ("Analyst Count", "Analyst Count", "int", None),
+    ("Target Mean", "Target Mean", "num", 2),
+    ("Target High", "Target High", "num", 2),
+    ("Target Low", "Target Low", "num", 2),
+    ("Employees", "Employees", "int", None),
+    ("Country", "Country", "text", None),
+    ("Website", "Website", "text", None),
 ]
 
 
@@ -227,16 +360,22 @@ def _py(x):
 
 def payload(market: str) -> dict | None:
     """The scan table for one market as a compact JSON dict (None = no data yet)."""
-    p = MARKETS[market]["table"]
-    if not p.exists():
+    p = market_config(market)["table"]
+    df = storage.read_scan_table(p)
+    if df is None:
         return None
-    df = pd.read_parquet(p)  # symbol stays a regular column (it leads each row)
-    cfg = MARKETS[market]
+    cfg = market_config(market)
 
     cols = []
-    for key, label, kind, dec in COL_SPECS:
+    for key, label, kind, dec in COL_SPECS + FUNDAMENTAL_COLUMNS:
         if key not in df.columns:
             continue
+        # A column that is empty for every row carries no information, so it is
+        # dropped rather than rendered as a blank strip.
+        if kind == "text" and key not in ("symbol", "name", "sector"):
+            values = df[key].dropna().astype(str).str.strip()
+            if values.empty or not values.any():
+                continue
         c = {
             "key": key,
             "label": f"Price ({cfg['currency']})" if key == "price" else label,
@@ -245,7 +384,7 @@ def payload(market: str) -> dict | None:
         if dec is not None:
             c["dec"] = dec
         # filter bounds for numeric columns (skipped when constant or all-null)
-        if kind in ("num", "int", "rsi"):
+        if kind in ("num", "int", "rsi", "pct", "money"):
             vals = df[key].dropna()
             if not vals.empty:
                 vmin, vmax = float(vals.min()), float(vals.max())
@@ -277,7 +416,12 @@ def health() -> dict:
 
 
 def _market_closes(market: str, now: datetime) -> tuple[datetime, datetime]:
-    if market == "us":
+    # The exchange comes from the index's own `market` field. The two original
+    # markets carry it explicitly; anything else is resolved from its JSON.
+    source = market_config(market).get("source_market")
+    if source is None:
+        source = "us" if market == "us" else "india"
+    if source == "us":
         zone = ZoneInfo("America/New_York")
         close_hour, close_minute = 16, 0
     else:
@@ -343,7 +487,7 @@ def last_updated() -> dict:
     return {
         "markets": {
             market: _daily_candle_status(market)
-            for market in ("us", "india")
+            for market in market_keys()
         },
         "universe_refresh": {
             key: read_refresh_last_updated(key)
@@ -361,72 +505,6 @@ def _child_env() -> dict[str, str]:
     child to UTF-8 keeps the log readable in the UI.
     """
     return {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
-
-
-def _run_task(task: str, extra: list[str] | None = None,
-              timeout: int = 300) -> JSONResponse:
-    """Run a pixi task in the project root and return its log as JSON.
-
-    Falls back to invoking the script directly with the current interpreter
-    when `pixi` is not on PATH (e.g. the server was started outside pixi).
-    """
-    extra = extra or []
-    cmd = ["pixi", "run", task, *extra]
-    try:
-        proc = subprocess.run(
-            cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=timeout,
-            encoding="utf-8", errors="replace", env=_child_env(),
-        )
-    except FileNotFoundError:
-        # Map the pixi task to its direct entry point.
-        direct = {
-            "refresh_market_index_list": ["--refresh-index"],
-            "update-data": [],
-        }.get(task)
-        if direct is None:
-            return JSONResponse(
-                {"ok": False, "error": f"pixi not found and no fallback for '{task}'"},
-                status_code=500,
-            )
-        fallback = [sys.executable, str(ROOT / "src" / "get_data.py"), *direct, *extra]
-        try:
-            proc = subprocess.run(
-                fallback, cwd=str(ROOT), capture_output=True, text=True,
-                timeout=timeout, encoding="utf-8", errors="replace",
-                env=_child_env(),
-            )
-        except subprocess.TimeoutExpired:
-            return JSONResponse(
-                {"ok": False, "error": f"{task} timed out after {timeout}s"},
-                status_code=504,
-            )
-    except subprocess.TimeoutExpired:
-        return JSONResponse(
-            {"ok": False, "error": f"{task} timed out after {timeout}s"},
-            status_code=504,
-        )
-
-    out = (proc.stdout or "") + (proc.stderr or "")
-    # Drop pixi's environment noise (SSL_CERT_DIR warning, task banner) so the
-    # UI shows just the pipeline log.
-    lines = [
-        ln for ln in out.splitlines()
-        if ln.strip()
-        and "SSL_CERT_DIR" not in ln
-        and not ln.startswith("Pixi task (")
-    ]
-    log_text = "\n".join(lines).strip()
-    if proc.returncode != 0:
-        _write_error_report(f"{task}_errors.json", {
-            "returncode": proc.returncode,
-            "log": log_text,
-            "at": datetime.now(timezone.utc).isoformat(),
-        })
-    return JSONResponse({
-        "ok": proc.returncode == 0,
-        "returncode": proc.returncode,
-        "log": log_text,
-    }, status_code=200 if proc.returncode == 0 else 500)
 
 
 def _update_job(job_id: str, **changes) -> None:
@@ -561,74 +639,6 @@ def _run_update_job(job_id: str, extra: list[str]) -> None:
         )
 
 
-@app.post("/api/refresh-index")
-def refresh_index(market: str | None = None):
-    """Run `pixi run refresh_market_index_list` (Step 1_Refresh_Index_list).
-
-    Deletes the cached index files and rebuilds them from upstream. Blocks
-    until the command finishes and returns its log so the UI can show it.
-    `market` may be "us" or "india" to refresh just one side.
-    """
-    extra = []
-    if market in MARKETS:
-        extra.append("--" + ("usa" if market == "us" else "india"))
-    return _run_task("refresh_market_index_list", extra)
-
-
-def _fno_symbols_from_bhavcopy(bhavcopy_path: Path) -> tuple[list[str], str]:
-    required_columns = {"TradDt", "FinInstrmTp", "TckrSymb"}
-    try:
-        bhavcopy = pd.read_csv(bhavcopy_path, usecols=required_columns)
-    except ValueError as exc:
-        raise ValueError(
-            "Bhav.csv is not the NSE F&O UDiFF Common Bhavcopy Final file "
-            "or is missing required columns."
-        ) from exc
-    if bhavcopy.empty:
-        raise ValueError("Bhav.csv contains no F&O records.")
-
-    instrument_types = bhavcopy["FinInstrmTp"].astype(str).str.strip().str.upper()
-    fno_symbols = sorted(set(
-        bhavcopy.loc[instrument_types.isin({"IDO", "STO"}), "TckrSymb"]
-        .dropna()
-        .astype(str)
-        .str.strip()
-        .str.upper()
-    ))
-    if not fno_symbols:
-        raise ValueError("Bhav.csv contains no IDO or STO symbols.")
-
-    trade_dates = pd.to_datetime(bhavcopy["TradDt"], errors="coerce").dropna()
-    if trade_dates.empty:
-        raise ValueError("Bhav.csv has no valid trade date.")
-    return fno_symbols, trade_dates.max().date().isoformat()
-
-
-def _fetch_yahoo_fno_metadata(symbol: str) -> dict:
-    yahoo_symbol = _FNO_INDEX_YAHOO_SYMBOLS.get(symbol, symbol + ".NS")
-    info = yf.Ticker(yahoo_symbol).get_info()
-    company_name = info.get("longName") or info.get("shortName")
-    if not company_name:
-        raise ValueError(f"Yahoo Finance returned no company name for {yahoo_symbol}")
-    company_name = str(company_name).strip().removesuffix(" Limited").rstrip()
-    return {
-        "symbol": symbol,
-        "company_name": company_name,
-        "sector": info.get("sector"),
-        "industry": info.get("industry"),
-    }
-
-
-def _write_json_atomically(path: Path, records: list[dict]) -> None:
-    temp_path = path.with_suffix(path.suffix + ".tmp")
-    try:
-        temp_path.write_text(json.dumps(records, indent=2), encoding="utf-8")
-        os.replace(temp_path, path)
-    finally:
-        if temp_path.exists():
-            temp_path.unlink()
-
-
 def _write_error_report(name: str, payload: dict) -> Path | None:
     """Persist a failure report under data/logs/ (best effort).
 
@@ -646,126 +656,15 @@ def _write_error_report(name: str, payload: dict) -> Path | None:
         return None
 
 
-@app.post("/api/refresh-fno-india")
-def refresh_fno_india(workers: int | None = None):
-    """Fetch Yahoo metadata for unique IDO/STO symbols in data/Bhav.csv."""
-    worker_count = _intraday_default_workers() if workers is None else workers
-    if not 1 <= worker_count <= _intraday_max_workers():
-        return JSONResponse(
-            {
-                "ok": False,
-                "error": (
-                    f"workers must be between 1 and {_intraday_max_workers()}"
-                ),
-            },
-            status_code=400,
-        )
-    if not _FNO_BHAVCOPY.is_file():
-        return JSONResponse(
-            {
-                "ok": False,
-                "error": (
-                    "data/Bhav.csv was not found. Download and extract the NSE "
-                    "F&O-UDiFF Common Bhavcopy Final file, rename it Bhav.csv, "
-                    "and place it in the data folder."
-                ),
-            },
-            status_code=400,
-        )
-    try:
-        symbols, trade_date = _fno_symbols_from_bhavcopy(_FNO_BHAVCOPY)
-    except (OSError, ValueError, pd.errors.ParserError) as exc:
-        _write_error_report("bhavcopy_errors.json", {
-            "error": f"{type(exc).__name__}: {exc}",
-            "at": datetime.now(timezone.utc).isoformat(),
-        })
-        return JSONResponse(
-            {"ok": False, "error": f"Could not refresh F&O India list: {exc}"},
-            status_code=400,
-        )
+@app.post("/api/load-indices/jobs")
+def load_indices_job(workers: int | None = None):
+    """Start Load Indices as a background job that reports progress.
 
-    metadata_by_symbol = {}
-    failures = {}
-    with ThreadPoolExecutor(max_workers=min(worker_count, len(symbols))) as executor:
-        futures = {
-            executor.submit(_fetch_yahoo_fno_metadata, symbol): symbol
-            for symbol in symbols
-        }
-        for future in as_completed(futures):
-            symbol = futures[future]
-            try:
-                metadata_by_symbol[symbol] = future.result()
-            except Exception as exc:
-                failures[symbol] = f"{type(exc).__name__}: {exc}"
-    if failures:
-        _write_error_report("fetch_errors_fno.json", dict(sorted(failures.items())))
-        summary = "; ".join(
-            f"{symbol}: {reason}"
-            for symbol, reason in list(sorted(failures.items()))[:10]
-        )
-        remaining = len(failures) - min(len(failures), 10)
-        if remaining:
-            summary += f"; and {remaining} more"
-        return JSONResponse(
-            {
-                "ok": False,
-                "error": (
-                    f"Yahoo Finance metadata failed for {len(failures)} of "
-                    f"{len(symbols)} symbols. No files were replaced. {summary}"
-                ),
-            },
-            status_code=502,
-        )
-
-    records = [metadata_by_symbol[symbol] for symbol in symbols]
-    with _INTRADAY_LOCK:
-        _write_json_atomically(_FNO_INDIA_DETAIL, records)
-        # Only clear an existing cache. Creating one here would leave a 20 KB
-        # empty database behind before the user ever runs an incremental load.
-        if _FNO_INDIA_DETAIL.with_suffix(".sqlite3").exists():
-            connection = _open_intraday_cache("FNO INDIA", create=False)
-            try:
-                connection.execute("DELETE FROM intraday_table")
-                connection.commit()
-            finally:
-                connection.close()
-    write_refresh_last_updated("fno_india")
-
-    return {
-        "ok": True,
-        "log": (
-            f"Wrote {len(records)} unique IDO/STO symbols to "
-            f"data/FNO INDIA.json (Bhavcopy trade date {trade_date}, "
-            f"{worker_count} workers)."
-        ),
-        "count": len(records),
-        "trade_date": trade_date,
-        "workers": worker_count,
-    }
-
-
-def _nifty200_symbols() -> list[str]:
-    """NIFTY 200 constituents from NSE's official index CSV."""
-    response = requests.get(_NIFTY200_NSE_URL, headers=_NSE_HEADERS, timeout=30)
-    response.raise_for_status()
-    frame = pd.read_csv(io.StringIO(response.text))
-    if "Symbol" not in frame.columns:
-        raise ValueError("NSE NIFTY 200 CSV has no Symbol column")
-    if "Series" in frame.columns:
-        frame = frame[frame["Series"] == "EQ"]
-    symbols = sorted({
-        str(symbol).strip().upper()
-        for symbol in frame["Symbol"].dropna()
-        if str(symbol).strip()
-    })
-    if not symbols:
-        raise ValueError("NSE NIFTY 200 CSV returned no symbols")
-    return symbols
-
-
-@app.post("/api/refresh-nifty200-list")
-def refresh_nifty200_list(workers: int | None = None):
-    """Build data/NIFTY 200.json from NSE constituents + Yahoo metadata."""
+    The synchronous endpoint above is fine for a script, but the UI needs a
+    percentage while the nine lists download. This wraps the same
+    `Load_Indices` call in the shared progress-job machinery, so the menu can
+    poll `/api/update-data/jobs/{id}` exactly like the incremental loads do.
+    """
     worker_count = _intraday_default_workers() if workers is None else workers
     if not 1 <= worker_count <= _intraday_max_workers():
         return JSONResponse(
@@ -773,103 +672,88 @@ def refresh_nifty200_list(workers: int | None = None):
              "error": f"workers must be between 1 and {_intraday_max_workers()}"},
             status_code=400,
         )
+    return _start_progress_job(_run_load_indices_job, worker_count,
+                               key="load-indices")
+
+
+def _run_load_indices_job(job_id: str, worker_count: int) -> None:
+    """Run Load Indices in a worker thread, publishing per-list progress."""
+    def report(done: int, total: int) -> None:
+        _update_job(job_id, progress=round(100 * done / max(1, total)))
+
     try:
-        symbols = _nifty200_symbols()
-    except (OSError, ValueError, pd.errors.ParserError) as exc:
-        _write_error_report("nifty200_list_errors.json", {
-            "error": f"{type(exc).__name__}: {exc}",
+        result = load_indices_lists(workers=worker_count, progress=report)
+    except Exception as exc:  # noqa: BLE001 - surface the message, never crash
+        message = f"{type(exc).__name__}: {exc}"
+        _write_error_report("load_indices_errors.json", {
+            "error": message,
             "at": datetime.now(timezone.utc).isoformat(),
         })
-        return JSONResponse(
-            {"ok": False, "error": f"Could not read the NIFTY 200 list: {exc}"},
-            status_code=400,
-        )
+        _update_job(job_id, status="failed", ok=False, error=message,
+                    log=message)
+        return
 
-    metadata_by_symbol = {}
-    failures = {}
-    with ThreadPoolExecutor(max_workers=min(worker_count, len(symbols))) as executor:
-        futures = {
-            executor.submit(_fetch_yahoo_fno_metadata, symbol): symbol
-            for symbol in symbols
-        }
-        for future in as_completed(futures):
-            symbol = futures[future]
-            try:
-                metadata_by_symbol[symbol] = future.result()
-            except Exception as exc:
-                failures[symbol] = f"{type(exc).__name__}: {exc}"
-    if failures:
-        _write_error_report("fetch_errors_nifty200.json",
-                            dict(sorted(failures.items())))
-        summary = "; ".join(
-            f"{symbol}: {reason}"
-            for symbol, reason in list(sorted(failures.items()))[:10]
-        )
-        remaining = len(failures) - min(len(failures), 10)
-        if remaining:
-            summary += f"; and {remaining} more"
-        return JSONResponse(
-            {"ok": False,
-             "error": (f"Yahoo Finance metadata failed for {len(failures)} of "
-                       f"{len(symbols)} symbols. No files were replaced. {summary}")},
-            status_code=502,
-        )
-
-    records = [metadata_by_symbol[symbol] for symbol in symbols]
-    with _INTRADAY_LOCK:
-        _write_json_atomically(_NIFTY200_DETAIL, records)
-        # Create the cache with its schema only. The incremental load fills it;
-        # refreshing the list must never download bars.
-        connection = _open_intraday_cache("NIFTY 200")
-        try:
-            connection.execute("DELETE FROM intraday_table")
-            connection.commit()
-        finally:
-            connection.close()
-    write_refresh_last_updated("nifty200_list")
-
-    return {
-        "ok": True,
-        "log": (f"Wrote {len(records)} NIFTY 200 symbols to data/NIFTY 200.json "
-                f"({worker_count} workers)."),
-        "count": len(records),
-        "workers": worker_count,
-    }
+    failed = [r for r in result["results"] if not r["ok"]]
+    summary = "; ".join(f"{r['label']}: {r['error']}" for r in failed)
+    lines = [
+        ("✓ " if r["ok"] else "✗ ") + r["label"] +
+        (f" — {r['count']} records" if r["ok"] else f" — {r['error']}")
+        for r in result["results"]
+    ]
+    header = (
+        f"Loaded {result['loaded']}/{result['total']} lists into data/indices/ "
+        f"({result['removed']} old file(s) removed)."
+        + (f" Failed: {summary}" if summary else "")
+    )
+    _update_job(
+        job_id,
+        status="completed",
+        ok=bool(result["ok"]),
+        progress=100,
+        log=header + ("\n" + "\n".join(lines) if lines else ""),
+        error=None if result["ok"] else header,
+        results=result["results"],
+    )
 
 
-@app.post("/api/update-data")
-def update_data(market: str | None = None):
-    """Run `pixi run update-data` (Step 2 prices + Step 3 indicators).
+def _market_cli_args(market: str | None) -> list[str]:
+    """The `update-data` flags that select one market.
 
-    Step 1_Refresh_Index_list is bypassed — the cached index list is reused.
-    `market` may be "us" or "india" to update just one side.
+    The two original markets keep their dedicated `--usa` / `--india` flags;
+    every other index is passed through `--market <key>`.
     """
-    extra = []
-    if market in MARKETS:
-        extra.append("--" + ("usa" if market == "us" else "india"))
-    return _run_task("update-data", extra, timeout=1800)
+    if not market:
+        return []
+    if market == "us":
+        return ["--usa"]
+    if market == "india":
+        return ["--india"]
+    return ["--market", market]
 
 
 @app.post("/api/update-data/jobs")
 def start_update_job(market: str | None = None, scan_workers: int | None = None,
                      download_workers: int | None = None):
     """Start an incremental update and return its job ID for progress polling."""
-    if market is not None and market not in MARKETS:
+    if market is not None and not _is_market(market):
         return JSONResponse(
             {"ok": False, "error": f"unknown market '{market}'"},
             status_code=400,
         )
-    if market in ("us", "india"):
+    if market:
         status = _daily_candle_status(market)
         if not status["enabled"]:
             next_close = datetime.fromisoformat(status["next_close"])
+            zone = ZoneInfo("America/New_York"
+                            if market_config(market).get("source_market") == "us"
+                            else "Asia/Kolkata")
             return JSONResponse(
                 {
                     "ok": False,
                     "error": (
                         f"This market candle is already current. "
                         f"Next update available after "
-                        f"{next_close.astimezone(ZoneInfo('America/New_York' if market == 'us' else 'Asia/Kolkata')).strftime('%d %b %Y, %H:%M %Z')}."
+                        f"{next_close.astimezone(zone).strftime('%d %b %Y, %H:%M %Z')}."
                     ),
                 },
                 status_code=429,
@@ -885,9 +769,7 @@ def start_update_job(market: str | None = None, scan_workers: int | None = None,
             {"ok": False, "error": f"download_workers must be between 1 and {max_workers}"},
             status_code=400,
         )
-    extra = []
-    if market:
-        extra.append("--" + ("usa" if market == "us" else "india"))
+    extra = _market_cli_args(market)
     if scan_workers is not None:
         extra.extend(["--scan-workers", str(scan_workers)])
     if download_workers is not None:
@@ -910,6 +792,17 @@ def update_job_status(job_id: str):
 
 @app.get("/api/markets/{market}/scan")
 def scan(market: str):
+    # A daily market is backed by its own scan database, so it is resolved
+    # first. That covers the two original markets and every index the user has
+    # selected and loaded, whose table lives at data/db/<stem>_Table_Data.sqlite3.
+    if _is_market(market):
+        p = payload(market)
+        if p is None:
+            return JSONResponse(
+                {"error": "no data", "task": "update-data"}, status_code=404
+            )
+        return p
+
     universe = _chart_universe(market)
     if universe is not None:
         records = _universe_records(universe)
@@ -917,94 +810,92 @@ def scan(market: str):
             {"key": "symbol", "label": "Ticker", "kind": "text"},
             {"key": "name", "label": "Name", "kind": "text"},
             {"key": "sector", "label": "Sector", "kind": "text"},
-            {"key": "industry", "label": "Industry", "kind": "text"},
         ]
         return {
             "market": market,
             "label": _universe_config(universe)["label"],
-            "currency": "INR",
+            "currency": _universe_currency(universe),
             "columns": columns,
             "rows": [
                 [
                     record["symbol"],
                     record.get("name", ""),
                     record.get("sector", ""),
-                    record.get("industry", ""),
                 ]
                 for record in records
             ],
             "n": len(records),
         }
-    if market not in MARKETS:
-        return JSONResponse({"error": f"unknown market '{market}'"}, status_code=404)
-    p = payload(market)
-    if p is None:
-        task = "update-data-us" if market == "us" else "update-data-india"
-        return JSONResponse(
-            {"error": "no data", "task": task}, status_code=404
-        )
-    return p
+    return JSONResponse({"error": f"unknown market '{market}'"}, status_code=404)
 
 
 def _universe_config(universe: str | None = None) -> dict:
     """Config for one intraday universe, keyed by its ticker-list file stem.
 
-    The list is `data/<key>.json` and its cache is `data/<key>.sqlite3`, so the
-    two always travel together and a new list needs no code change.
+    The list is `data/indices/<key>.json` and its cache is
+    `data/db/<key>.sqlite3`. The indices folder is the only source of
+    universes, so what "Load Indices" writes is exactly what the dropdowns
+    offer.
     """
     key = universe or _DEFAULT_UNIVERSE
     if not key or Path(key).name != key or key in _NON_UNIVERSE_JSON:
         raise ValueError(f"unknown intraday universe '{key}'")
-    detail = _DATA_DIR / (key + _INTRADAY_LIST_SUFFIX)
+    detail = _INDICES_DIR / (key + _INTRADAY_LIST_SUFFIX)
     if not detail.exists():
         raise ValueError(f"unknown intraday universe '{key}'")
     return {
         "key": key,
         "label": key,
         "detail": detail,
-        "cache": _DATA_DIR / (key + ".sqlite3"),
+        "cache": DB_DIR / (key + ".sqlite3"),
         "error_prefix": re.sub(r"[^a-z0-9]+", "_", key.lower()).strip("_"),
     }
 
 
 def _universe_keys() -> list[str]:
-    """Every ticker-list JSON in data/, alphabetically (the dropdown order)."""
-    keys = []
-    for path in _DATA_DIR.glob("*" + _INTRADAY_LIST_SUFFIX):
-        if path.name in _NON_UNIVERSE_JSON or not path.is_file():
-            continue
-        keys.append(path.stem)
-    return sorted(keys, key=str.lower)
+    """The Intraday dropdown's universes, in `_INTRADAY_UNIVERSES` order.
+
+    Only lists that actually exist in data/indices/ are returned, so a missing
+    JSON never produces a dead dropdown entry.
+    """
+    if not _INDICES_DIR.exists():
+        return []
+    return [
+        key for key in _INTRADAY_UNIVERSES
+        if (_INDICES_DIR / (key + _INTRADAY_LIST_SUFFIX)).is_file()
+    ]
 
 
 def _universe_records(universe: str | None = None) -> list[dict]:
-    """Load one intraday universe's ticker list and normalize its metadata."""
+    """Load one intraday universe's ticker list and normalize its metadata.
+
+    Two on-disk shapes are accepted: a bare list and the envelope
+    "Load Indices" writes (`{"records": [...], "count": n, ...}`).
+    """
     cfg = _universe_config(universe)
     detail = cfg["detail"]
     if not detail.exists():
         raise FileNotFoundError(
             f"{detail.name} was not found; refresh the {cfg['label']} list first"
         )
-    records = json.loads(detail.read_text(encoding="utf-8"))
+    payload = json.loads(detail.read_text(encoding="utf-8"))
+    if isinstance(payload, dict):
+        records = payload.get("records")
+    else:
+        records = payload
     if not isinstance(records, list) or not records:
         raise ValueError(f"{detail.name} is empty or invalid")
     normalized_records = []
     for record in records:
         if not isinstance(record, dict) or not record.get("symbol"):
             raise ValueError(f"{detail.name} contains an invalid ticker record")
-        company_name = str(record.get("company_name") or "").strip()
+        company_name = str(record.get("company_name") or record.get("name") or "").strip()
         normalized_records.append({
             "symbol": str(record["symbol"]).strip().upper(),
             "name": company_name.removesuffix(" Limited").rstrip(),
             "sector": record.get("sector") or "",
-            "industry": record.get("industry") or "",
         })
     return normalized_records
-
-
-def _fno_records() -> list[dict]:
-    """The F&O universe (kept for callers that predate the NIFTY 200 universe)."""
-    return _universe_records("fno")
 
 
 def _session_ids(index: pd.DatetimeIndex) -> np.ndarray:
@@ -1098,6 +989,23 @@ def _macd_histogram(close: pd.Series) -> np.ndarray:
     return (macd_line - signal_line).to_numpy(dtype=float)
 
 
+def _ema_vwap_distance(bars: pd.DataFrame) -> float:
+    """EMA(5) minus the session-anchored VWAP on the latest bar.
+
+    This is the Pine script's ``DISTANCE`` plot: ``ta.ema(close, 5) - ta.vwap``.
+    It is an intraday quantity — the VWAP rebases every NSE session — so it is
+    computed from the intraday bars, not the daily candles.
+    """
+    if bars.empty:
+        return np.nan
+    close_series = bars["Close"]
+    close = close_series.to_numpy(dtype=float)
+    volume = bars["Volume"].fillna(0).to_numpy(dtype=float)
+    ema5 = close_series.ewm(span=5, adjust=False).mean().to_numpy()
+    vwap = _session_vwap(close, volume, bars.index)
+    return float(ema5[-1] - vwap[-1])
+
+
 def _signal_state(bars: pd.DataFrame) -> str | None:
     """Latest Pine "Shama ORB, VWAP, EMA5 + MACD" signal state.
 
@@ -1160,11 +1068,24 @@ def _signal_state(bars: pd.DataFrame) -> str | None:
     return direction if confirmed else None
 
 
-def _day_change_pct(bars: pd.DataFrame) -> float:
-    """Percent change from the current session's first bar to the latest close.
+def _day_change_pct(bars: pd.DataFrame,
+                    previous_close: float | None = None,
+                    latest_close: float | None = None) -> float:
+    """Percent change from the previous session's close to the latest close.
 
-    The intraday cache holds several sessions, so the baseline is the first bar
-    of the latest NSE trading day, not the first bar in the frame.
+    This is the convention every quote page uses: ``(last - prev) / prev``,
+    where **both** ends are official daily closes.
+
+    Using the last 1-minute bar as the numerator is not good enough. Yahoo's
+    1-minute series stops at 15:29 and misses the 15:30-15:40 closing auction,
+    so it can differ from the official close by several tenths of a percent —
+    on a volatile name more than half a percent. That error lands directly in
+    the % column, which is why a few tickers looked wrong while the baseline
+    was already correct.
+
+    `previous_close` and `latest_close` are the official closes of the prior
+    and current sessions. When either is missing the cached bars are used
+    instead, which keeps a fresh cache showing something rather than a blank.
     """
     if bars.empty:
         return np.nan
@@ -1173,11 +1094,543 @@ def _day_change_pct(bars: pd.DataFrame) -> float:
     session_bars = bars[session == latest_session]
     if session_bars.empty:
         return np.nan
-    first_close = float(session_bars["Close"].iloc[0])
-    last_close = float(session_bars["Close"].iloc[-1])
-    if not np.isfinite(first_close) or first_close == 0:
+
+    last = latest_close
+    if last is None or not np.isfinite(last) or last <= 0:
+        last = float(session_bars["Close"].iloc[-1])
+    if not np.isfinite(last):
         return np.nan
-    return (last_close - first_close) / first_close * 100
+
+    baseline = previous_close
+    if baseline is None or not np.isfinite(baseline) or baseline <= 0:
+        earlier = bars[session < latest_session]
+        if earlier.empty:
+            # Only one session cached: fall back to its first bar so a fresh
+            # cache still shows something rather than a blank cell.
+            baseline = float(session_bars["Close"].iloc[0])
+        else:
+            baseline = float(earlier["Close"].iloc[-1])
+    if not np.isfinite(baseline) or baseline == 0:
+        return np.nan
+    return (last - baseline) / baseline * 100
+
+
+def _cached_session_dates(universe: str | None = None,
+                          count: int = 2) -> list[date]:
+    """The newest `count` trading days present in the intraday cache.
+
+    The cache is authoritative for which sessions exist, so this is what the
+    daily price files are matched against. Deriving it from the data (rather
+    than walking back weekdays) keeps it correct across holidays.
+    """
+    cfg = _universe_config(universe)
+    if not cfg["cache"].exists():
+        return []
+    connection = sqlite3.connect(cfg["cache"], timeout=30)
+    try:
+        rows = connection.execute(
+            "SELECT DISTINCT timestamp FROM minute_bars "
+            "ORDER BY timestamp DESC LIMIT 2000"
+        ).fetchall()
+    finally:
+        connection.close()
+    days: list[date] = []
+    seen: set[date] = set()
+    for (timestamp,) in rows:
+        day = datetime.fromtimestamp(
+            int(timestamp), timezone.utc).astimezone(_INDIA_ZONE).date()
+        if day not in seen:
+            seen.add(day)
+            days.append(day)
+            if len(days) == count:
+                break
+    return days
+
+
+def _latest_session_date(universe: str | None = None) -> date | None:
+    """The newest trading day in the intraday cache."""
+    days = _cached_session_dates(universe, 1)
+    return days[0] if days else None
+
+
+def _previous_session_date(universe: str | None = None) -> date | None:
+    """The trading day before the newest cached session.
+
+    A history that is missing the previous session must not silently
+    contribute an older close, so callers match this date exactly.
+    """
+    days = _cached_session_dates(universe, 2)
+    return days[1] if len(days) > 1 else None
+
+
+def _cached_daily_closes(session: date,
+                         universe: str | None = None) -> dict[str, float]:
+    """Official closes already stored for one session, keyed by symbol."""
+    cfg = _universe_config(universe)
+    if not cfg["cache"].exists():
+        return {}
+    connection = sqlite3.connect(cfg["cache"], timeout=30)
+    try:
+        rows = connection.execute(
+            "SELECT symbol, close FROM daily_closes WHERE session = ?",
+            (session.isoformat(),),
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        connection.close()
+    return {str(symbol).upper(): float(close) for symbol, close in rows}
+
+
+def _store_daily_closes(session: date, closes: dict[str, float],
+                        universe: str | None = None) -> None:
+    """Persist official closes so they are fetched once per session, not per tick."""
+    if not closes:
+        return
+    connection = _open_intraday_cache(universe)
+    try:
+        connection.executemany(
+            "INSERT OR REPLACE INTO daily_closes (symbol, session, close) "
+            "VALUES (?, ?, ?)",
+            [(symbol, session.isoformat(), close)
+             for symbol, close in closes.items()],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _fetch_daily_closes(symbols: list[str], session: date,
+                        workers: int = 8,
+                        universe: str | None = None) -> dict[str, float]:
+    """Yahoo's official close for one session, for the symbols that need it.
+
+    One batched daily request, so this is a single round-trip rather than one
+    per ticker. It only runs when the daily price files are missing the session,
+    and the result is cached, so in steady state it never runs at all.
+    """
+    if not symbols:
+        return {}
+    yahoo_symbols = {
+        symbol: _intraday_yahoo_symbol(universe, symbol)
+        for symbol in symbols
+    }
+    try:
+        frame = yf.download(
+            tickers=list(yahoo_symbols.values()),
+            period="7d",
+            interval="1d",
+            auto_adjust=True,
+            group_by="ticker",
+            progress=False,
+            threads=max(1, min(workers, len(symbols))),
+            timeout=60,
+        )
+    except Exception:
+        return {}
+    if frame is None or frame.empty:
+        return {}
+    if isinstance(frame.columns, pd.MultiIndex):
+        level = next(
+            (lv for lv in range(frame.columns.nlevels)
+             if set(map(str, frame.columns.get_level_values(lv)))
+             & set(yahoo_symbols.values())),
+            None,
+        )
+        if level is None:
+            return {}
+    else:
+        level = None
+
+    closes: dict[str, float] = {}
+    for symbol, yahoo_symbol in yahoo_symbols.items():
+        try:
+            if level is None:
+                sub = frame
+            else:
+                sub = frame.xs(yahoo_symbol, axis=1, level=level, drop_level=True)
+        except (KeyError, ValueError):
+            continue
+        sub = sub.dropna(subset=["Close"])
+        if sub.empty:
+            continue
+        index = pd.to_datetime(sub.index)
+        if index.tz is not None:
+            index = index.tz_convert(_INDIA_ZONE).tz_localize(None)
+        match = sub.loc[index.normalize() == pd.Timestamp(session), "Close"]
+        if match.empty:
+            continue
+        value = float(match.iloc[-1])
+        if np.isfinite(value) and value > 0:
+            closes[symbol.upper()] = value
+    return closes
+
+
+def _previous_closes(symbols: list[str],
+                     universe: str | None = None,
+                     workers: int = 8) -> dict[str, float]:
+    """Official previous-session close per symbol.
+
+    Three sources, cheapest first:
+
+    1. `daily_closes` in the universe's SQLite cache — one query, no I/O.
+    2. The daily bars written by `pixi run update-data` — a few ms of disk.
+    3. One batched Yahoo daily request, only for whatever is still missing.
+
+    The row is matched by *date*, not by position: the newest row is the
+    current (still forming) session, and a ticker that missed a day would
+    otherwise silently shift the baseline by a whole session. Anything still
+    unresolved is omitted, and the caller falls back to the cached bars.
+    """
+    session = _previous_session_date(universe)
+    if session is None:
+        return {}
+    return _session_closes(symbols, session, universe, workers)
+
+
+def _latest_closes(symbols: list[str],
+                   universe: str | None = None,
+                   workers: int = 8) -> dict[str, float]:
+    """Official close of the newest cached session, per symbol.
+
+    The % column needs this as its numerator: the last 1-minute bar stops at
+    15:29 and misses the closing auction, so it is not the official close.
+
+    The daily bars are deliberately **not** used here. Their newest row is the
+    session still in progress, so its "close" is just the last traded price at
+    the moment `update-data` ran — a partial value that would make % disagree
+    with every quote page. Only the SQLite cache and a live Yahoo daily request
+    are trusted for the current session.
+    """
+    session = _latest_session_date(universe)
+    if session is None:
+        return {}
+    return _session_closes(symbols, session, universe, workers,
+                           allow_files=False)
+
+
+def _session_closes(symbols: list[str], session: date,
+                    universe: str | None = None,
+                    workers: int = 8,
+                    allow_files: bool = True) -> dict[str, float]:
+    """Official close for one session, resolved from the cheapest source.
+
+    `allow_files=False` skips the daily bars, which are only authoritative
+    for sessions that have already finished.
+    """
+    try:
+        market = _universe_daily_market(universe)
+    except ValueError:
+        return {}
+    if market is None:
+        return {}
+
+    closes = _cached_daily_closes(session, universe)
+    wanted = [s for s in symbols if s.upper() not in closes]
+    if not wanted:
+        return closes
+
+    if allow_files:
+        bars_path = market_config(market)["bars"]
+        from_files: dict[str, float] = {}
+        for symbol in wanted:
+            series = storage.read_bars_column(
+                bars_path, symbol, "Close", session)
+            if series is None or series.empty:
+                continue
+            value = float(series.iloc[-1])
+            if np.isfinite(value) and value > 0:
+                from_files[symbol.upper()] = value
+        closes.update(from_files)
+        _store_daily_closes(session, from_files, universe)
+
+    missing = [s for s in wanted if s.upper() not in closes]
+    if missing:
+        fetched = _fetch_daily_closes(missing, session, workers, universe)
+        closes.update(fetched)
+        _store_daily_closes(session, fetched, universe)
+    return closes
+
+
+def _latest_volumes(symbols: list[str],
+                    universe: str | None = None,
+                    workers: int = 8) -> dict[str, float]:
+    """Official traded volume for the newest cached session, per symbol.
+
+    The intraday cache's volume is the sum of the 1-minute bars, which stop at
+    15:29 and therefore miss the closing auction — measured at 74-94% of the
+    official figure. RVOL compares today's volume against a 20-day average, so
+    that shortfall lands directly in the column.
+
+    The daily bars are not used here: their newest row is the session still in
+    progress, so its volume is a snapshot from whenever `update-data` ran.
+    """
+    session = _latest_session_date(universe)
+    if session is None:
+        return {}
+    return _session_volumes(symbols, session, universe, workers,
+                            allow_files=False)
+
+
+def _session_volumes(symbols: list[str], session: date,
+                     universe: str | None = None,
+                     workers: int = 8,
+                     allow_files: bool = True) -> dict[str, float]:
+    """Official volume for one session, from the daily bars or Yahoo.
+
+    `allow_files=False` skips the daily bars, which are only authoritative for
+    sessions that have already finished.
+    """
+    try:
+        market = _universe_daily_market(universe)
+    except ValueError:
+        return {}
+    if market is None:
+        return {}
+
+    volumes: dict[str, float] = {}
+    wanted = list(symbols)
+    if allow_files:
+        bars_path = market_config(market)["bars"]
+        wanted = []
+        for symbol in symbols:
+            series = storage.read_bars_column(
+                bars_path, symbol, "Volume", session)
+            if series is None or series.empty:
+                wanted.append(symbol)
+                continue
+            value = float(series.iloc[-1])
+            if np.isfinite(value) and value > 0:
+                volumes[symbol.upper()] = value
+            else:
+                wanted.append(symbol)
+
+    if wanted:
+        volumes.update(_fetch_daily_volumes(wanted, session, workers, universe))
+    return volumes
+
+
+def _fetch_daily_volumes(symbols: list[str], session: date,
+                         workers: int = 8,
+                         universe: str | None = None) -> dict[str, float]:
+    """Yahoo's official volume for one session, for the symbols that need it."""
+    if not symbols:
+        return {}
+    yahoo_symbols = {
+        symbol: _intraday_yahoo_symbol(universe, symbol)
+        for symbol in symbols
+    }
+    try:
+        frame = yf.download(
+            tickers=list(yahoo_symbols.values()),
+            period="7d",
+            interval="1d",
+            auto_adjust=True,
+            group_by="ticker",
+            progress=False,
+            threads=max(1, min(workers, len(symbols))),
+            timeout=60,
+        )
+    except Exception:
+        return {}
+    if frame is None or frame.empty:
+        return {}
+    if isinstance(frame.columns, pd.MultiIndex):
+        level = next(
+            (lv for lv in range(frame.columns.nlevels)
+             if set(map(str, frame.columns.get_level_values(lv)))
+             & set(yahoo_symbols.values())),
+            None,
+        )
+        if level is None:
+            return {}
+    else:
+        level = None
+
+    volumes: dict[str, float] = {}
+    for symbol, yahoo_symbol in yahoo_symbols.items():
+        try:
+            if level is None:
+                sub = frame
+            else:
+                sub = frame.xs(yahoo_symbol, axis=1, level=level, drop_level=True)
+        except (KeyError, ValueError):
+            continue
+        sub = sub.dropna(subset=["Volume"])
+        if sub.empty:
+            continue
+        index = pd.to_datetime(sub.index)
+        if index.tz is not None:
+            index = index.tz_convert(_INDIA_ZONE).tz_localize(None)
+        match = sub.loc[index.normalize() == pd.Timestamp(session), "Volume"]
+        if match.empty:
+            continue
+        value = float(match.iloc[-1])
+        if np.isfinite(value) and value > 0:
+            volumes[symbol.upper()] = value
+    return volumes
+
+
+def _universe_daily_market(universe: str | None) -> str | None:
+    """Which daily market's price files cover this intraday universe.
+
+    The intraday lists are Indian indices, so they map to the `india` daily
+    prices. A universe with no daily coverage simply gets no official baseline
+    and falls back to the cached bars.
+
+    Any index the user selected resolves through `market_config()`, so a list
+    that was never hard-coded here still gets its own daily bars.
+    """
+    key = universe or _DEFAULT_UNIVERSE
+    if key in _INTRADAY_DAILY_MARKET:
+        return _INTRADAY_DAILY_MARKET[key]
+    if _is_market(key):
+        return key
+    return None
+
+
+def _daily_bars(symbol: str, universe: str | None = None,
+                latest_volume: float | None = None) -> pd.DataFrame | None:
+    """One ticker's daily candles, repaired and free of the partial session.
+
+    The intraday table's ADX, RVOL, MACD and Stoch RSI are daily-candle
+    indicators, so they read this frame instead of the 1-minute cache. ADX(14)
+    and RVOL(20) need 14 and 20 daily bars, which is far more history than the
+    five sessions the intraday cache holds — so the daily bars are the base.
+
+    The bars written by `update-data` are not directly usable, though:
+
+    * Its newest row is the session **still in progress**, so its "close" is
+      just the last traded price at the moment the job ran. Feeding that to an
+      EMA or an ATR makes every daily indicator drift during the day.
+    * It can be missing whole sessions. 46 of the 200 NIFTY 200 files were
+      missing the previous trading day, which silently shifts every rolling
+      window by one bar.
+
+    So the frame is repaired against the intraday cache, which is authoritative
+    for which sessions exist and holds the official close for each of them: the
+    partial current row is replaced, and any missing session is filled in.
+
+    Returns None when neither source has data, so the caller can fall back to
+    the intraday bars rather than blank the cell.
+    """
+    try:
+        market = _universe_daily_market(universe)
+    except ValueError:
+        return None
+    if market is None:
+        return None
+
+    path = market_config(market)["bars"]
+    frame = storage.read_bars(path, symbol.upper())
+    if frame is not None and not frame.empty:
+        required = {"Open", "High", "Low", "Close", "Volume"}
+        if not required.issubset(frame.columns):
+            frame = None
+    if frame is not None and not frame.empty:
+        frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+        if frame.index.tz is None:
+            frame.index = frame.index.tz_localize(_INDIA_ZONE)
+        else:
+            frame.index = frame.index.tz_convert(_INDIA_ZONE)
+        frame = _repair_daily_bars(frame, symbol, universe, latest_volume)
+        if frame is not None and len(frame) >= 2:
+            return frame
+
+    # No usable daily history: fall back to whatever the intraday cache can give.
+    return _daily_bars_from_intraday(symbol, universe)
+
+
+def _repair_daily_bars(frame: pd.DataFrame, symbol: str,
+                       universe: str | None = None,
+                       latest_volume: float | None = None
+                       ) -> pd.DataFrame | None:
+    """Replace the partial current session and fill any missing sessions.
+
+    The intraday cache is authoritative for which sessions exist and what their
+    official close is, so it is used to correct the history rather than to
+    replace it (it only holds five sessions, not enough for ADX(14)).
+
+    `latest_volume` is the official traded volume for the current session. The
+    intraday cache's own volume stops at 15:29 and misses the closing auction,
+    so it is only a fallback.
+    """
+    intraday = _daily_bars_from_intraday(symbol, universe)
+    if intraday is None or intraday.empty:
+        return frame
+
+    latest = intraday.index[-1].normalize()
+    # Drop the cached row for the session still in progress: its close is a
+    # snapshot from whenever `update-data` last ran, not the official close.
+    frame = frame[frame.index.normalize() < latest]
+    if frame.empty:
+        return intraday
+
+    # Fill any session the history is missing, then append the current one.
+    missing = intraday[~intraday.index.normalize().isin(
+        frame.index.normalize())]
+    if not missing.empty:
+        frame = pd.concat([frame, missing]).sort_index()
+    frame = frame[~frame.index.duplicated(keep="last")]
+
+    if latest_volume is not None and np.isfinite(latest_volume) and latest_volume > 0:
+        frame.loc[frame.index.normalize() == latest, "Volume"] = latest_volume
+    return frame
+
+
+def _daily_bars_from_intraday(symbol: str,
+                              universe: str | None = None
+                              ) -> pd.DataFrame | None:
+    """Daily OHLCV aggregated from the intraday cache, one row per session.
+
+    The intraday cache is the only local source that is guaranteed to contain
+    every session the table is showing, so aggregating it gives daily candles
+    that line up with the % column and never carry a partial session.
+    """
+    bars = _read_intraday_cache(symbol, universe)
+    if bars is None or bars.empty:
+        return None
+    local = bars.tz_convert(_INDIA_ZONE)
+    daily = local.resample("1D").agg({
+        "Open": "first",
+        "High": "max",
+        "Low": "min",
+        "Close": "last",
+        "Volume": "sum",
+    })
+    daily = daily.dropna(subset=["Open", "High", "Low", "Close"])
+    if daily.empty:
+        return None
+    return daily
+
+
+def _daily_indicator_values(symbol: str,
+                            universe: str | None = None,
+                            latest_volume: float | None = None) -> dict | None:
+    """ADX, RVOL, MACD and Stoch RSI from the ticker's daily candles.
+
+    These four columns are daily-timeframe indicators. Computing them on
+    intraday bars produced values on a completely different scale (MACD in
+    single digits instead of tens, ADX roughly half), so they are read from the
+    daily bars and only fall back to intraday bars when no daily history exists.
+
+    `latest_volume` is the official traded volume for the current session; the
+    intraday cache's volume misses the closing auction, which would understate
+    RVOL by 6-26%.
+    """
+    daily = _daily_bars(symbol, universe, latest_volume)
+    if daily is None or len(daily) < 2:
+        return None
+    try:
+        values = _intraday_indicators(daily, daily, None)
+    except (KeyError, ValueError, TypeError):
+        return None
+    return {
+        "adx": values["adx"],
+        "rvol": values["rvol"],
+        "macd": values["macd"],
+        "stoch_rsi": values["stoch_rsi"],
+    }
 
 
 def _adx(bars: pd.DataFrame) -> float:
@@ -1200,11 +1653,15 @@ def _adx(bars: pd.DataFrame) -> float:
 
 
 def _intraday_indicators(bars: pd.DataFrame,
-                         adx_bars: pd.DataFrame | None = None) -> dict:
+                         adx_bars: pd.DataFrame | None = None,
+                         previous_close: float | None = None,
+                         latest_close: float | None = None) -> dict:
     """Compute the latest ADX, relative volume, MACD line, Stoch RSI, and signals.
 
     `adx_bars` lets the caller pin ADX to a fixed timeframe (the table always
     uses 5-minute bars) while the other indicators follow the displayed bars.
+    `previous_close` and `latest_close` are the official daily closes used by
+    the % column.
     """
     high, low, close = bars["High"], bars["Low"], bars["Close"]
     volume = bars["Volume"].fillna(0)
@@ -1225,7 +1682,8 @@ def _intraday_indicators(bars: pd.DataFrame,
     signal = _signal_state(bars)
     return {
         "signal": signal,
-        "change_pct": _day_change_pct(bars),
+        "distance": _ema_vwap_distance(bars),
+        "change_pct": _day_change_pct(bars, previous_close, latest_close),
         "adx": adx,
         "rvol": relative_volume.iloc[-1],
         "macd": macd_line.iloc[-1],
@@ -1302,15 +1760,38 @@ def _shutdown_indicator_pool() -> None:
 
 
 def _compute_indicator_row(bars: pd.DataFrame,
-                           interval: str) -> dict:
-    """Price + indicators for one ticker, from its cached bars."""
-    # ADX is pinned to 5-minute bars regardless of the table interval.
-    adx_bars = _resample_intraday_bars(bars, _ADX_INTERVAL)
+                           interval: str,
+                           previous_close: float | None = None,
+                           symbol: str | None = None,
+                           universe: str | None = None,
+                           latest_close: float | None = None,
+                           latest_volume: float | None = None) -> dict:
+    """Price + indicators for one ticker.
+
+    Every column is a **daily**-candle indicator except two, which are
+    intraday by nature:
+
+    * **Distance** — ``EMA(5) - session VWAP``. The VWAP rebases every NSE
+      session, so it only means anything on intraday bars.
+    * **Signal** — the EMA(5)/VWAP crossover state machine, also session-based.
+
+    When no daily history exists the daily columns fall back to the intraday
+    bars so the cells are never blanked.
+    """
     shown = _resample_intraday_bars(bars, interval)
     if shown.empty:
         raise ValueError("no bars at this interval")
-    indicators = _intraday_indicators(shown, adx_bars)
-    return {"price": shown["Close"].iloc[-1], **indicators}
+    indicators = _intraday_indicators(shown, None, previous_close, latest_close)
+    daily = _daily_indicator_values(symbol, universe, latest_volume) if symbol else None
+    if daily is not None:
+        indicators.update(daily)
+    # Price is the official close, matching what a screener or quote page
+    # reports. The last 1-minute bar stops at 15:29 and misses the closing
+    # auction, so it is only a fallback when no official close is available.
+    price = latest_close
+    if price is None or not np.isfinite(price) or price <= 0:
+        price = shown["Close"].iloc[-1]
+    return {"price": price, **indicators}
 
 
 def _indicator_chunk(payload: tuple) -> dict:
@@ -1318,9 +1799,9 @@ def _indicator_chunk(payload: tuple) -> dict:
 
     Runs in a child process, so it must be a module-level function and must not
     touch the parent's state. Reading inside the worker keeps the DataFrames out
-    of the pickled payload.
+    of the pickled payload; the closes are small enough to send along.
     """
-    symbols, universe, interval, limit = payload
+    symbols, universe, interval, limit, previous_closes, latest_closes, latest_volumes = payload
     frames = _read_intraday_frames(symbols, universe, limit)
     rows = {}
     for symbol in symbols:
@@ -1328,7 +1809,10 @@ def _indicator_chunk(payload: tuple) -> dict:
         try:
             if bars is None or bars.empty:
                 raise ValueError("no cached bars")
-            rows[symbol.upper()] = _compute_indicator_row(bars, interval)
+            rows[symbol.upper()] = _compute_indicator_row(
+                bars, interval, previous_closes.get(symbol.upper()),
+                symbol, universe, latest_closes.get(symbol.upper()),
+                latest_volumes.get(symbol.upper()))
         except (KeyError, ValueError):
             rows[symbol.upper()] = None
     return rows
@@ -1337,7 +1821,11 @@ def _indicator_chunk(payload: tuple) -> dict:
 def _compute_indicator_rows(symbols: list[str], interval: str,
                             universe: str | None = None,
                             workers: int = 0,
-                            timings: dict | None = None) -> dict[str, dict | None]:
+                            timings: dict | None = None,
+                            previous_closes: dict[str, float] | None = None,
+                            latest_closes: dict[str, float] | None = None,
+                            latest_volumes: dict[str, float] | None = None
+                            ) -> dict[str, dict | None]:
     """Indicator rows for many tickers, in parallel when it pays off.
 
     Falls back to a single-process pass whenever the pool is unavailable or the
@@ -1345,13 +1833,25 @@ def _compute_indicator_rows(symbols: list[str], interval: str,
     """
     if not symbols:
         return {}
+    if previous_closes is None:
+        previous_closes = _previous_closes(symbols, universe)
+    if latest_closes is None:
+        latest_closes = _latest_closes(symbols, universe)
+    if latest_volumes is None:
+        latest_volumes = _latest_volumes(symbols, universe)
     pool = None
     if workers > 1 and len(symbols) >= _INDICATOR_POOL_MIN_SYMBOLS:
         pool = _indicator_pool()
     if pool is not None:
         size = max(1, -(-len(symbols) // _INDICATOR_POOL_WORKERS))
         payloads = [
-            (symbols[i:i + size], universe, interval, _INTRADAY_READ_LIMIT)
+            (symbols[i:i + size], universe, interval, _INTRADAY_READ_LIMIT,
+             {s.upper(): previous_closes[s.upper()]
+              for s in symbols[i:i + size] if s.upper() in previous_closes},
+             {s.upper(): latest_closes[s.upper()]
+              for s in symbols[i:i + size] if s.upper() in latest_closes},
+             {s.upper(): latest_volumes[s.upper()]
+              for s in symbols[i:i + size] if s.upper() in latest_volumes})
             for i in range(0, len(symbols), size)
         ]
         try:
@@ -1375,7 +1875,10 @@ def _compute_indicator_rows(symbols: list[str], interval: str,
         try:
             if bars is None or bars.empty:
                 raise ValueError("no cached bars")
-            rows[symbol.upper()] = _compute_indicator_row(bars, interval)
+            rows[symbol.upper()] = _compute_indicator_row(
+                bars, interval, previous_closes.get(symbol.upper()),
+                symbol, universe, latest_closes.get(symbol.upper()),
+                latest_volumes.get(symbol.upper()))
         except (KeyError, ValueError):
             rows[symbol.upper()] = None
     return rows
@@ -1423,10 +1926,22 @@ def _open_intraday_cache(universe: str | None = None,
             macd REAL,
             stoch_rsi REAL,
             signal TEXT,
+            distance REAL,
             refreshed_at TEXT NOT NULL,
             last_bar_ts INTEGER,
             bar_count INTEGER,
+            indicator_version INTEGER,
             PRIMARY KEY (interval, symbol)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS daily_closes (
+            symbol TEXT NOT NULL,
+            session TEXT NOT NULL,
+            close REAL NOT NULL,
+            PRIMARY KEY (symbol, session)
         )
         """
     )
@@ -1438,6 +1953,9 @@ def _open_intraday_cache(universe: str | None = None,
         connection.execute("ALTER TABLE intraday_table ADD COLUMN signal TEXT")
     if "change_pct" not in columns:
         connection.execute("ALTER TABLE intraday_table ADD COLUMN change_pct REAL")
+    # `distance` is the intraday EMA(5) - session VWAP column.
+    if "distance" not in columns:
+        connection.execute("ALTER TABLE intraday_table ADD COLUMN distance REAL")
     # `last_bar_ts`/`bar_count` let Live skip tickers whose bars did not change.
     if "last_bar_ts" not in columns:
         connection.execute(
@@ -1445,6 +1963,10 @@ def _open_intraday_cache(universe: str | None = None,
     if "bar_count" not in columns:
         connection.execute(
             "ALTER TABLE intraday_table ADD COLUMN bar_count INTEGER")
+    # Rows written by an older indicator methodology must not be reused.
+    if "indicator_version" not in columns:
+        connection.execute(
+            "ALTER TABLE intraday_table ADD COLUMN indicator_version INTEGER")
     # The signal used to be stored as two mutually exclusive columns. Fold any
     # surviving values into `signal` so an old cache renders without a refresh.
     if "buy" in columns or "sell" in columns:
@@ -1628,7 +2150,17 @@ def _download_intraday_batch(symbols: list[str], workers: int,
         options["period"] = f"{_INTRADAY_HISTORY_DAYS}d"
     else:
         options["start"] = start
-    return yf.download(**options)
+    try:
+        return yf.download(**options)
+    except Exception as exc:  # noqa: BLE001 - surface the real reason
+        # A rate limit is the common failure and reads as "no data" otherwise,
+        # which sends the user looking for a bug in the ticker list.
+        if "rate limit" in str(exc).lower() or "429" in str(exc):
+            raise RuntimeError(
+                "Yahoo Finance is rate-limiting 1-minute downloads. "
+                "Wait a few minutes and try again, or lower the worker count."
+            ) from exc
+        raise
 
 
 def _india_session_cutoff(now: datetime | None = None) -> int:
@@ -1647,6 +2179,43 @@ def _india_session_cutoff(now: datetime | None = None) -> int:
         if candidate.weekday() < 5:
             trading_days += 1
     return int(candidate.astimezone(timezone.utc).timestamp())
+
+
+def _universe_currency(universe: str | None) -> str:
+    """The currency an intraday universe's prices are quoted in.
+
+    Read from the index's own JSON, so a US list shows USD and an Indian one
+    INR instead of every universe being labelled INR.
+    """
+    try:
+        return market_config(universe or _DEFAULT_UNIVERSE).get("currency") or "INR"
+    except KeyError:
+        return "INR"
+
+
+def _intraday_yahoo_symbol(universe: str | None, symbol: str,
+                           records: list[dict] | None = None) -> str:
+    """The Yahoo ticker for one intraday universe member.
+
+    A record that carries its own `yahoo_symbol` (commodities, cryptos,
+    currencies) uses it verbatim. Otherwise the suffix comes from the index's
+    own `market` field, so a US list gets bare tickers and an Indian one gets
+    `.NS` — the old hard-coded `.NS` broke every non-Indian universe.
+    """
+    if records:
+        for record in records:
+            if record.get("symbol") == symbol:
+                explicit = record.get("yahoo_symbol")
+                if explicit:
+                    return str(explicit)
+                break
+    if symbol in _FNO_INDEX_YAHOO_SYMBOLS:
+        return _FNO_INDEX_YAHOO_SYMBOLS[symbol]
+    try:
+        suffix = market_config(universe or _DEFAULT_UNIVERSE).get("suffix", "")
+    except KeyError:
+        suffix = ".NS"
+    return symbol + suffix
 
 
 def _sync_intraday_cache(workers: int,
@@ -1668,7 +2237,7 @@ def _sync_intraday_cache(workers: int,
     if not symbols:
         raise ValueError(f"{cfg['label']} list contains no ticker symbols")
     yahoo_symbols = {
-        symbol: _FNO_INDEX_YAHOO_SYMBOLS.get(symbol, symbol + ".NS")
+        symbol: _intraday_yahoo_symbol(universe, symbol, records)
         for symbol in symbols
     }
 
@@ -1827,7 +2396,9 @@ def _sync_intraday_cache(workers: int,
         phase["write"] = round(time.monotonic() - t_write, 3)
     if not cached_bars:
         raise RuntimeError(
-            f"Yahoo Finance returned no {cfg['label']} 1-minute data")
+            f"Yahoo Finance returned no {cfg['label']} 1-minute data. "
+            "If this repeats, Yahoo is likely rate-limiting — wait a few "
+            "minutes and retry with fewer workers.")
     latest_bar_ist = (
         datetime.fromtimestamp(latest_timestamp, timezone.utc)
         .astimezone(_INDIA_ZONE)
@@ -1905,13 +2476,12 @@ def _intraday_rows(records: list[dict],
         if values is None:
             values = {
                 "price": None, "signal": None, "change_pct": None, "adx": None,
-                "rvol": None, "macd": None, "stoch_rsi": None,
+                "distance": None, "rvol": None, "macd": None, "stoch_rsi": None,
             }
         merged = {
             "symbol": record["symbol"],
             "name": record.get("name", ""),
             "sector": record.get("sector", ""),
-            "industry": record.get("industry", ""),
             **values,
         }
         rows.append([_py(merged[column["key"]]) for column in _INTRADAY_COLUMNS])
@@ -1927,9 +2497,11 @@ def _intraday_rows(records: list[dict],
             _py(merged["macd"]),
             _py(merged["stoch_rsi"]),
             _py(merged["signal"]),
+            _py(merged["distance"]),
             refreshed_at,
             values.get("last_bar_ts"),
             values.get("bar_count"),
+            _INDICATOR_VERSION,
         ))
     return rows, snapshot_rows
 
@@ -1940,6 +2512,11 @@ def _previous_indicator_rows(interval: str,
 
     Live reuses these for tickers that received no new bar, so a quiet minute
     costs one aggregate query instead of 200 indicator recomputations.
+
+    Rows written by an older indicator methodology are discarded: the snapshot
+    carries `indicator_version`, and a mismatch forces a full recompute so a
+    change to how a column is derived takes effect on the next refresh instead
+    of being masked by the reuse path.
     """
     cfg = _universe_config(universe)
     if not cfg["cache"].exists():
@@ -1949,7 +2526,7 @@ def _previous_indicator_rows(interval: str,
         rows = connection.execute(
             """
             SELECT symbol, price, change_pct, adx, rvol, macd, stoch_rsi,
-                   signal, last_bar_ts, bar_count
+                   signal, distance, last_bar_ts, bar_count, indicator_version
             FROM intraday_table WHERE interval = ?
             """,
             (interval,),
@@ -1967,11 +2544,13 @@ def _previous_indicator_rows(interval: str,
             "macd": macd,
             "stoch_rsi": stoch_rsi,
             "signal": signal,
+            "distance": distance,
             "last_bar_ts": last_bar_ts,
             "bar_count": bar_count,
+            "indicator_version": indicator_version,
         }
         for (symbol, price, change_pct, adx, rvol, macd, stoch_rsi, signal,
-             last_bar_ts, bar_count) in rows
+             distance, last_bar_ts, bar_count, indicator_version) in rows
     }
 
 
@@ -1990,15 +2569,29 @@ def _build_intraday_response(interval: str, workers: int,
     # rest keep the indicator values already in the snapshot table.
     fingerprint = _intraday_fingerprint(symbols, universe)
     previous = _previous_indicator_rows(interval, universe)
+    # Official daily closes for both ends of the % ratio. The numerator matters
+    # as much as the baseline: the last 1-minute bar stops at 15:29 and misses
+    # the closing auction, so it is not the official close.
+    previous_closes = _previous_closes(symbols, universe)
+    latest_closes = _latest_closes(symbols, universe)
+    latest_volumes = _latest_volumes(symbols, universe)
     indicator_rows: dict[str, dict | None] = {}
     stale = []
+    # Every column the snapshot stores. A row missing any of them is not
+    # reusable: it was written by an older methodology or a failed refresh, and
+    # reusing it would keep that cell blank forever because the bars never
+    # change again.
+    required_values = ("adx", "distance", "rvol", "macd", "stoch_rsi")
     for symbol in symbols:
         key = symbol.upper()
         current = fingerprint.get(key)
         cached = previous.get(key)
-        if (cached is not None and current is not None
+        has_values = cached is not None and all(
+            cached.get(name) is not None for name in required_values)
+        if (has_values and current is not None
                 and cached.get("last_bar_ts") == current[0]
-                and cached.get("bar_count") == current[1]):
+                and cached.get("bar_count") == current[1]
+                and cached.get("indicator_version") == _INDICATOR_VERSION):
             indicator_rows[key] = cached
         else:
             stale.append(symbol)
@@ -2010,7 +2603,8 @@ def _build_intraday_response(interval: str, workers: int,
 
     if stale:
         computed = _compute_indicator_rows(
-            stale, interval, universe, workers, timings)
+            stale, interval, universe, workers, timings,
+            previous_closes, latest_closes, latest_volumes)
         for symbol, values in computed.items():
             key = symbol.upper()
             current = fingerprint.get(key)
@@ -2035,8 +2629,9 @@ def _build_intraday_response(interval: str, workers: int,
             """
             INSERT INTO intraday_table
             (interval, symbol, name, sector, price, change_pct, adx, rvol, macd,
-             stoch_rsi, signal, refreshed_at, last_bar_ts, bar_count)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             stoch_rsi, signal, distance, refreshed_at, last_bar_ts, bar_count,
+             indicator_version)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             snapshot_rows,
         )
@@ -2050,18 +2645,18 @@ def _build_intraday_response(interval: str, workers: int,
     return {
         "market": "nifty200",
         "label": cfg["label"],
-        "currency": "INR",
+        "currency": _universe_currency(universe),
         "interval": interval,
         "refreshed_at": datetime.now(timezone.utc).isoformat(),
         "n": len(rows),
         "cache": cache,
-        "columns": _INTRADAY_COLUMNS,
+        "columns": _intraday_columns(universe),
         "rows": rows,
     }
 
-
 def _empty_intraday_response(interval: str, cfg: dict,
-                             records: list[dict]) -> dict:
+                             records: list[dict],
+                             universe: str | None = None) -> dict:
     """The table for a universe whose cache has never been built.
 
     Every ticker is listed with blank indicator cells, so the UI shows the
@@ -2073,15 +2668,14 @@ def _empty_intraday_response(interval: str, cfg: dict,
             record["symbol"],
             record.get("name", ""),
             record.get("sector", ""),
-            record.get("industry", ""),
-            None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None,
         ]
         for record in records
     ]
     return {
         "market": "nifty200",
         "label": cfg["label"],
-        "currency": "INR",
+        "currency": _universe_currency(universe),
         "interval": interval,
         "refreshed_at": None,
         "n": len(rows),
@@ -2092,7 +2686,7 @@ def _empty_intraday_response(interval: str, cfg: dict,
             "updated_stocks": 0,
             "workers": 0,
         },
-        "columns": _INTRADAY_COLUMNS,
+        "columns": _intraday_columns(universe),
         "rows": rows,
     }
 
@@ -2104,25 +2698,31 @@ def _build_cached_intraday_response(interval: str,
     records = _universe_records(universe)
     # Read-only: never create the cache just to render an empty table.
     if not cfg["cache"].exists():
-        return _empty_intraday_response(interval, cfg, records)
-    connection = _open_intraday_cache(universe, create=False)
+        return _empty_intraday_response(interval, cfg, records, universe)
     try:
-        snapshot = pd.read_sql_query(
-            """
-            SELECT symbol, name, sector, price, change_pct, adx, rvol, macd,
-                   stoch_rsi, signal, refreshed_at
-            FROM intraday_table
-            WHERE interval = ?
-            ORDER BY rowid
-            """,
-            connection,
-            params=(interval,),
-        )
-        latest_row = connection.execute(
-            "SELECT MAX(timestamp) FROM minute_bars"
-        ).fetchone()
-    finally:
-        connection.close()
+        connection = _open_intraday_cache(universe, create=False)
+        try:
+            snapshot = pd.read_sql_query(
+                """
+                SELECT symbol, name, sector, price, change_pct, adx, rvol, macd,
+                       stoch_rsi, signal, distance, refreshed_at
+                FROM intraday_table
+                WHERE interval = ?
+                ORDER BY rowid
+                """,
+                connection,
+                params=(interval,),
+            )
+            latest_row = connection.execute(
+                "SELECT MAX(timestamp) FROM minute_bars"
+            ).fetchone()
+        finally:
+            connection.close()
+    except (sqlite3.Error, pd.errors.DatabaseError):
+        # A cache that is mid-write, half-created, or from an older schema must
+        # not break the table. Show the universe with blank cells; the next
+        # incremental load rebuilds it.
+        return _empty_intraday_response(interval, cfg, records, universe)
     latest_timestamp = latest_row[0] if latest_row else None
     latest_bar_ist = (
         datetime.fromtimestamp(latest_timestamp, timezone.utc)
@@ -2161,25 +2761,25 @@ def _build_cached_intraday_response(interval: str,
                 record["symbol"],
                 record.get("name", ""),
                 record.get("sector", ""),
-                record.get("industry", ""),
                 _py(cached.price) if cached else None,
                 _py(cached.change_pct) if cached else None,
-                _py(cached.signal) if cached else None,
                 _py(cached.adx) if cached else None,
+                _py(cached.distance) if cached else None,
                 _py(cached.rvol) if cached else None,
                 _py(cached.macd) if cached else None,
                 _py(cached.stoch_rsi) if cached else None,
+                _py(cached.signal) if cached else None,
             ])
         refreshed_at = str(snapshot["refreshed_at"].iloc[0]) if "refreshed_at" in snapshot else datetime.now(timezone.utc).isoformat()
         return {
             "market": "nifty200",
             "label": cfg["label"],
-            "currency": "INR",
+            "currency": _universe_currency(universe),
             "interval": interval,
             "refreshed_at": refreshed_at,
             "n": len(rows),
             "cache": snapshot_counts,
-            "columns": _INTRADAY_COLUMNS,
+            "columns": _intraday_columns(universe),
             "rows": rows,
         }
 
@@ -2190,7 +2790,10 @@ def _build_cached_intraday_response(interval: str,
     # The 1m snapshot is already in the table, so this path only runs for the
     # other intervals — where the indicators must be recomputed from bars.
     indicator_rows = _compute_indicator_rows(
-        symbols, interval, universe, _intraday_default_workers())
+        symbols, interval, universe, _intraday_default_workers(),
+        previous_closes=_previous_closes(symbols, universe),
+        latest_closes=_latest_closes(symbols, universe),
+        latest_volumes=_latest_volumes(symbols, universe))
     cached_stocks = sum(1 for values in indicator_rows.values() if values)
     cached_bars = _intraday_bar_count(symbols, universe)
 
@@ -2199,13 +2802,12 @@ def _build_cached_intraday_response(interval: str,
         if values is None:
             values = {
                 "price": None, "signal": None, "change_pct": None, "adx": None,
-                "rvol": None, "macd": None, "stoch_rsi": None,
+                "distance": None, "rvol": None, "macd": None, "stoch_rsi": None,
             }
         merged = {
             "symbol": record["symbol"],
             "name": record.get("name", ""),
             "sector": record.get("sector", ""),
-            "industry": record.get("industry", ""),
             **values,
         }
         rows.append([_py(merged[column["key"]]) for column in _INTRADAY_COLUMNS])
@@ -2213,7 +2815,7 @@ def _build_cached_intraday_response(interval: str,
     return {
         "market": "nifty200",
         "label": cfg["label"],
-        "currency": "INR",
+        "currency": _universe_currency(universe),
         "interval": interval,
         "refreshed_at": datetime.now(timezone.utc).isoformat(),
         "n": len(rows),
@@ -2224,7 +2826,7 @@ def _build_cached_intraday_response(interval: str,
             "updated_stocks": 0,
             "workers": 0,
         },
-        "columns": _INTRADAY_COLUMNS,
+        "columns": _intraday_columns(universe),
         "rows": rows,
     }
 
@@ -2437,7 +3039,7 @@ def _run_intraday_sync(interval: str, workers: int | None,
 
 @app.get("/api/intraday/universes")
 def intraday_universes():
-    """The Index dropdown: every ticker list in data/, alphabetically."""
+    """The Intraday dropdown: NIFTY 200, NIFTY 500 and S&P 500."""
     return {
         "universes": [
             {"key": key, "label": key, **_universe_status(key)}
@@ -2445,6 +3047,40 @@ def intraday_universes():
         ],
         "default": _DEFAULT_UNIVERSE,
     }
+
+
+@app.get("/api/indices")
+def indices_catalogue():
+    """Every list in data/indices/, with its metadata, for the dropdowns.
+
+    The Investment and Intraday dropdowns both read this, so a list appears in
+    the UI as soon as "Load Indices" writes its JSON.
+
+    `_INVESTMENT_EXCLUDED` removes lists that are intraday-only. NIFTY 200 is
+    a trading universe for the Intraday tab, not an investment index, so it is
+    offered there but not in the Investment dropdown.
+    """
+    entries = []
+    if _INDICES_DIR.exists():
+        for path in sorted(_INDICES_DIR.glob("*.json"), key=lambda p: p.stem.lower()):
+            if path.stem in _INVESTMENT_EXCLUDED:
+                continue
+            entry = {"key": path.stem, "label": path.stem}
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                payload = None
+            if isinstance(payload, dict):
+                entry.update({
+                    "label": payload.get("label") or path.stem,
+                    "kind": payload.get("kind"),
+                    "count": payload.get("count"),
+                    "loaded_at": payload.get("loaded_at"),
+                    "market": payload.get("market"),
+                    "currency": payload.get("currency"),
+                })
+            entries.append(entry)
+    return {"indices": entries, "count": len(entries)}
 
 
 @app.post("/api/intraday/{universe}/jobs")
@@ -2495,7 +3131,8 @@ def _universe_status(universe: str) -> dict:
     list_ready = False
     if cfg["detail"].exists():
         try:
-            records = json.loads(cfg["detail"].read_text(encoding="utf-8"))
+            payload = json.loads(cfg["detail"].read_text(encoding="utf-8"))
+            records = payload.get("records") if isinstance(payload, dict) else payload
             list_ready = isinstance(records, list) and bool(records)
         except (OSError, ValueError):
             list_ready = False
@@ -2505,6 +3142,7 @@ def _universe_status(universe: str) -> dict:
     # has actually filled it, which is what the first-run flow waits for.
     cache_exists = cfg["cache"].exists()
     cache_has_bars = False
+    refreshed_at = None
     if cache_exists:
         try:
             connection = sqlite3.connect(
@@ -2514,6 +3152,13 @@ def _universe_status(universe: str) -> dict:
                 cache_has_bars = connection.execute(
                     "SELECT 1 FROM minute_bars LIMIT 1"
                 ).fetchone() is not None
+                # The Data Load menu shows one section per universe, so each
+                # needs its own "last updated" stamp rather than the stamp of
+                # whichever universe the table happens to be displaying.
+                row = connection.execute(
+                    "SELECT MAX(refreshed_at) FROM intraday_table WHERE interval = '1m'"
+                ).fetchone()
+                refreshed_at = row[0] if row else None
             finally:
                 connection.close()
         except sqlite3.Error:
@@ -2523,6 +3168,7 @@ def _universe_status(universe: str) -> dict:
         "list_ready": list_ready,
         "cache_ready": cache_exists,
         "cache_has_bars": cache_has_bars,
+        "refreshed_at": refreshed_at,
     }
 
 
@@ -2543,14 +3189,14 @@ def intraday_status():
         "intraday_cache_ready": fno["cache_ready"],
         "universes": universes,
         # Daily markets: the index list (SNP 500.json / NIFTY 500.json) and the scan table
-        # (SNP 500.parquet / NIFTY 500.parquet). The first-run prompt uses these to show the same
+        # (S&P_500_Table_Data / NIFTY_500_Table_Data). The first-run prompt uses these to show the same
         # guided flow as Intraday-FNO when a market has never been loaded.
         "markets": {
             market: {
-                "list_ready": MARKETS[market]["detail"].exists(),
-                "table_ready": MARKETS[market]["table"].exists(),
+                "list_ready": market_config(market)["detail"].exists(),
+                "table_ready": storage.scan_table_exists(market_config(market)["table"]),
             }
-            for market in ("us", "india")
+            for market in market_keys()
         },
     }
 
@@ -2671,7 +3317,12 @@ def _chart_payload(market: str, symbol: str, currency: str, interval: str,
 # The Intraday tab charts one universe at a time. The UI sends the universe key
 # as the chart market, so any list in data/ works without a lookup table.
 def _chart_universe(market: str) -> str | None:
-    """The universe key when `market` names an intraday list, else None."""
+    """The universe key when `market` names an intraday list, else None.
+
+    Every index in data/indices/ is a valid intraday universe, including the
+    two daily ones (SNP 500, NIFTY 500) — the caller decides between daily and
+    intraday bars from the requested interval.
+    """
     try:
         return _universe_config(market)["key"]
     except ValueError:
@@ -2681,6 +3332,21 @@ def _chart_universe(market: str) -> str | None:
 @app.get("/api/prices/{market}/{symbol}")
 def prices(market: str, symbol: str, interval: str = "1D"):
     """OHLCV and indicators for a ticker's chart interval."""
+    # The Investment dropdown sends the indices key, so map it back to the
+    # daily market whose bar database holds the candles.
+    market = _DAILY_MARKET_BY_INDEX.get(market, market)
+    # Every index in data/indices/ is both a daily market and an intraday
+    # universe, so the requested interval decides which one serves the chart:
+    # 1m/2m/5m come from the intraday cache, anything else from the daily bars.
+    wants_intraday = str(interval).strip().lower() in _INTRADAY_INTERVALS
+    if _is_market(market) and not wants_intraday:
+        cfg = market_config(market)
+        df = storage.read_bars(cfg["bars"], symbol)
+        if df is None or df.empty:
+            return JSONResponse(
+                {"error": f"no price data for {symbol}"}, status_code=404)
+        return _chart_payload(market, symbol, cfg["currency"], interval, df)
+
     universe = _chart_universe(market)
     if universe is not None:
         interval = str(interval).strip().lower()
@@ -2701,17 +3367,10 @@ def prices(market: str, symbol: str, interval: str = "1D"):
                 {"error": f"no intraday price data for {symbol}"},
                 status_code=404,
             )
-        return _chart_payload(market, symbol, "INR", interval, df, intraday=True)
+        return _chart_payload(market, symbol, _universe_currency(universe),
+                              interval, df, intraday=True)
 
-    if market not in MARKETS:
-        return JSONResponse({"error": f"unknown market '{market}'"}, status_code=404)
-    cfg = MARKETS[market]
-    p = cfg["prices"] / f"{symbol}.parquet"
-    if not p.exists():
-        return JSONResponse(
-            {"error": f"no price data for {symbol}"}, status_code=404)
-    return _chart_payload(
-        market, symbol, cfg["currency"], interval, pd.read_parquet(p))
+    return JSONResponse({"error": f"unknown market '{market}'"}, status_code=404)
 
 
 # ---- strategies / indicators ----------------------------------------------
@@ -2722,18 +3381,22 @@ def prices(market: str, symbol: str, interval: str = "1D"):
 
 def _load_bars(market: str, symbol: str, interval: str) -> pd.DataFrame | None:
     """The same OHLC frame the chart shows, so overlays line up with candles."""
-    universe = _chart_universe(market)
-    if universe is not None:
-        if interval not in _INTRADAY_INTERVALS:
+    market = _DAILY_MARKET_BY_INDEX.get(market, market)
+    # Same split as /api/prices: the interval decides daily vs intraday, so an
+    # index that is both still gets the right frame for its overlay.
+    wants_intraday = str(interval).strip().lower() in _INTRADAY_INTERVALS
+    if _is_market(market) and not wants_intraday:
+        df = storage.read_bars(market_config(market)["bars"], symbol)
+        if df is None or df.empty:
+            return None
+    else:
+        universe = _chart_universe(market)
+        if universe is None:
+            return None
+        if not wants_intraday:
             return None
         return _intraday_bars(symbol, interval, universe)
-    if market not in MARKETS:
-        return None
-    p = MARKETS[market]["prices"] / f"{symbol}.parquet"
-    if not p.exists():
-        return None
 
-    df = pd.read_parquet(p)
     df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
     df = df.sort_index()
     df = df.dropna(subset=["Open", "High", "Low", "Close"])
@@ -2765,7 +3428,8 @@ def apply_strategy(indicator_id: str, market: str, symbol: str,
     `params` is an optional JSON object overriding the indicator's defaults,
     e.g. `?params={"swingLength":20}`.
     """
-    if market not in MARKETS and _chart_universe(market) is None:
+    if not _is_market(market) and _chart_universe(market) is None \
+            and market not in _DAILY_MARKET_BY_INDEX:
         return JSONResponse({"error": f"unknown market '{market}'"}, status_code=404)
 
     df = _load_bars(market, symbol, interval)

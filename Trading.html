@@ -348,8 +348,33 @@
   .signal-buy { background: #00cc44; color: #04140a; }
   .signal-sell { background: #ef4444; color: #ffffff; }
 
+  /* Row-number column: a fixed, narrow gutter that never sorts or filters.
+     Centred so the digits sit in the middle of the gutter rather than hugging
+     one edge, and flush with the table's left border so the rounded corner
+     does not leave a visible inset. */
+  html .tabulator .tabulator-row .tabulator-cell.row-num-cell {
+    padding-left: 0;
+    padding-right: 0;
+    text-align: center;
+  }
+  html .tabulator .tabulator-header .tabulator-col.row-num-cell .tabulator-col-content {
+    padding-left: 0;
+    padding-right: 0;
+    text-align: center;
+  }
+  html .tabulator .tabulator-header .tabulator-col.row-num-cell .tabulator-col-title {
+    text-align: center;
+  }
+  .row-num {
+    display: block;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    color: var(--color-muted);
+  }
+
   /* ---- market tabs (header) -------------------------------------------- */
-  /* Same height as the other header buttons (Data Load, Columns, ...) and a
+  /* Same height as the other header buttons (Config, Columns, ...) and a
      bright glow on hover. The glow uses the accent token, so it stays visible
      on both the dark and light themes. */
   .market-tab {
@@ -401,10 +426,23 @@
       0 0 18px 5px rgba(239, 68, 68, .8),
       inset 0 0 16px rgba(239, 68, 68, .28) !important;
   }
+  /* The header is always a single row. Narrower viewports compact the spacing
+     and the search box instead of wrapping onto a second line, because a
+     wrapped header pushes the table down and looks broken. */
+  .app-header { flex-wrap: nowrap; }
+  /* `overflow-x: hidden` keeps the tabs on one row, but the index dropdowns
+     hang below the bar, so vertical overflow must stay visible or they would
+     be clipped. */
+  .app-header-tabs { min-width: 0; overflow-x: hidden; overflow-y: visible; }
   @media (max-width: 1400px) {
-    .app-header { height: auto; min-height: 72px; flex-wrap: wrap; gap: 4px 12px; }
-    .app-header-tabs { width: 100%; height: auto; flex: none; }
-    .app-header-controls { width: 100%; flex: none; justify-content: flex-start; }
+    .app-header { gap: 8px; padding-left: 12px; padding-right: 12px; }
+    .app-header-tabs { gap: 6px; }
+    .app-header-controls { gap: 6px; }
+    .app-header-controls input[type="text"] { width: 160px; }
+  }
+  @media (max-width: 1150px) {
+    .app-header-controls input[type="text"] { width: 140px; }
+    .app-header-tabs .market-tab { padding-left: 8px; padding-right: 8px; }
   }
 
   /* ---- theme toggle button --------------------------------------------- */
@@ -742,73 +780,6 @@ function SplashLogo() {
     }));
 }
 
-// Compact version of the splash logo for the first-run prompt dialogs: the
-// same halo, ripple rings and pulsing blurred glow, scaled to fit a dialog.
-// Every layer animates only transform/opacity, so it stays on the compositor.
-//
-// The wrapper is tall enough to contain the largest ripple ring (180px), so
-// the rings are never clipped by the dialog's rounded border.
-function PromptLogo() {
-  const ringBox = 'h-[180px] w-[180px]';
-  return h('div', {
-    className: 'relative mx-auto flex h-[200px] w-full items-center justify-center ' +
-               'animate-logo-appear',
-  },
-    h('div', { className: 'pointer-events-none absolute inset-0 flex items-center justify-center' },
-      h('div', { className: 'relative flex-none flex items-center justify-center ' + ringBox },
-        h('div', {
-          className: 'absolute inset-0 m-auto rounded-full animate-halo ' +
-                     'h-[170px] w-[170px] ' +
-                     'bg-[radial-gradient(circle,rgba(255,215,100,.38)_0%,rgba(255,190,50,.14)_45%,transparent_72%)]',
-        }),
-        [0, 1, 2].map(i => h('div', {
-          key: i,
-          className: 'absolute inset-0 rounded-full border-2 border-[rgba(255,225,140,.85)] ' +
-                     'animate-ripple ' +
-                     'bg-[radial-gradient(circle,transparent_56%,rgba(255,205,70,.14)_74%,rgba(255,225,140,.22)_88%,transparent_94%)]',
-          style: { animationDelay: (i * 1.2) + 's' },
-        })))),
-    h('img', {
-      src: '/logo.png', alt: '', 'aria-hidden': 'true',
-      className: 'pointer-events-none absolute inset-0 m-auto h-[92px] w-auto object-contain ' +
-                 'animate-logo-glow will-change-transform blur-[14px] saturate-[1.7]',
-    }),
-    h('img', {
-      src: '/logo.png', alt: 'Trading',
-      className: 'relative z-[1] h-[92px] w-auto object-contain',
-    }));
-}
-
-// Dialog header: the logo (with its splash effects) sits on top, centred, and
-// the Close button is right-aligned and vertically centred on the logo.
-function PromptHeader({ closeButton }) {
-  return h('div', { className: 'relative mb-1' },
-    h(PromptLogo),
-    closeButton
-      ? h('div', { className: 'absolute right-0 top-1/2 -translate-y-1/2' }, closeButton)
-      : null);
-}
-
-// Red Close button. `glow` adds the pulsing ripple + shadow used to signal
-// that every step of the prompt is complete.
-function PromptCloseButton({ onClick, glow, label }) {
-  return h('div', { className: 'relative' },
-    glow ? h('span', {
-      'aria-hidden': 'true',
-      className: 'pointer-events-none absolute inset-0 animate-close-ripple rounded-[6px] ' +
-                 'border-2 border-[#ef4444] bg-[radial-gradient(circle,rgba(239,68,68,.55),transparent_70%)]',
-    }) : null,
-    h('button', {
-      type: 'button',
-      onClick,
-      'aria-label': label || 'Close welcome prompt',
-      className: 'relative z-[1] rounded-[6px] border border-[#ef4444] bg-[#ef4444] ' +
-                 'px-2.5 py-1 text-[12px] font-semibold text-black transition-colors ' +
-                 'hover:bg-[#dc2626] hover:text-black ' +
-                 (glow ? 'shadow-[0_0_18px_rgba(239,68,68,.85)]' : ''),
-    }, 'Close'));
-}
-
 // Blank 36px track, 800px wide; one light pulse travels the width every 1s.
 function SplashBar() {
   return h('div', {
@@ -889,13 +860,6 @@ function SplashScreen({ onDone, onFinished }) {
 }
 
 /* ================================================================ helpers */
-function fmtCell(col, val) {
-  if (val === null || val === undefined) return '—';
-  if (typeof val === 'boolean') return val ? '✓' : '';
-  if (col && col.kind === 'int') return String(Math.round(Number(val)));
-  if (col && col.dec !== undefined) return Number(val).toFixed(col.dec);
-  return String(val);
-}
 
 /* ============================================================ data table */
 // RSI cell: Tabulator formatters receive a CellComponent and may return a
@@ -933,6 +897,25 @@ const pctFormatter = (dec) => (cell) => {
   return text + '%';
 };
 
+// Large currency amounts (market cap, revenue, …) in compact form so the
+// column stays narrow: 5.1T, 224.2B, 1.5M, 12.3K.
+const moneyFormatter = (cell) => {
+  const v = cell.getValue();
+  if (v === null || v === undefined || v === '') return '—';
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '—';
+  const abs = Math.abs(n);
+  const units = [[1e12, 'T'], [1e9, 'B'], [1e6, 'M'], [1e3, 'K']];
+  for (const [size, suffix] of units) {
+    if (abs >= size) {
+      const scaled = n / size;
+      const digits = Math.abs(scaled) >= 100 ? 0 : 1;
+      return scaled.toFixed(digits) + suffix;
+    }
+  }
+  return n.toFixed(0);
+};
+
 // Signal cell: the EMA5/VWAP crossover state is a single value ("buy" or
 // "sell"), so one column carries it. Coloured so the direction reads at a
 // glance; an empty cell means no crossover yet.
@@ -949,7 +932,7 @@ function signalFormatter(cell) {
 // Every column gets a filter button in its header. Text columns filter by a
 // value checklist (select all / reset / search); numeric columns filter by a
 // min–max range with two number boxes and a dual-handle slider.
-const NUMERIC_KINDS = ['num', 'int', 'rsi', 'pct'];
+const NUMERIC_KINDS = ['num', 'int', 'rsi', 'pct', 'money'];
 const isNumericCol = (c) => NUMERIC_KINDS.includes(c.kind);
 
 // Column filters are owned by App (one set per market tab) and persisted, so a
@@ -1235,8 +1218,36 @@ const COLUMN_LABEL_OVERRIDES = {
 const columnLabel = (c) => COLUMN_LABEL_OVERRIDES[c.key] || c.label;
 
 // Our API column spec -> Tabulator column definitions.
+// The serial-number column. Tabulator's built-in `rownum` formatter numbers
+// the rows it is currently displaying, so the count follows sorting and
+// filtering automatically and never needs to be stored in the data.
+const ROW_NUMBER_FIELD = '__row';
+const ROW_NUMBER_DEF = {
+  title: '#',
+  field: ROW_NUMBER_FIELD,
+  // Narrow enough for three digits (the largest universe is 503 rows) plus the
+  // tightened padding in `.row-num-cell`, and no wider.
+  width: 34,
+  minWidth: 34,
+  maxWidth: 34,
+  hozAlign: 'center',
+  resizable: false,
+  headerSort: false,
+  frozen: true,          // stays visible when the table scrolls sideways
+  formatter: 'rownum',
+  cssClass: 'row-num-cell',
+  // No filter button: a serial number has nothing to filter on.
+  titleFormatter: () => {
+    const span = document.createElement('span');
+    span.className = 'col-title-label';
+    span.textContent = '#';
+    span.title = 'Row number';
+    return span;
+  },
+};
+
 function toColumnDefs(columns, openRef) {
-  return columns.map(c => {
+  const defs = columns.map(c => {
     const numeric = isNumericCol(c);
     const label = columnLabel(c);
     const def = {
@@ -1255,9 +1266,12 @@ function toColumnDefs(columns, openRef) {
     if (c.kind === 'rsi') def.formatter = rsiFormatter;
     else if (c.kind === 'signal') def.formatter = signalFormatter;
     else if (c.kind === 'pct') def.formatter = pctFormatter(c.dec === undefined ? 1 : c.dec);
+    else if (c.kind === 'money') def.formatter = moneyFormatter;
     else if (c.dec !== undefined && c.kind !== 'text') def.formatter = decFormatter(c.dec);
     return def;
   });
+  // The serial number always leads the table.
+  return [ROW_NUMBER_DEF, ...defs];
 }
 
 // Row arrays (from the API) -> one object per row, keyed by column key.
@@ -1543,7 +1557,7 @@ function DataTable({ columns, rows, prefs, onPrefsChange, epoch,
     return next;
   });
 
-  return h('div', { className: 'relative mx-5 mb-3 mt-3 min-h-0 flex-1' },
+  return h('div', { className: 'relative mx-5 mb-3 mt-0 min-h-0 flex-1' },
     h('div', {
       ref: hostRef,
       className: 'h-full overflow-hidden rounded-[10px] border-2 border-border',
@@ -2837,9 +2851,11 @@ function condText(c) {
 
 function ChartModal({ symbol, market, currency, dark, active, setActive,
                       initialInterval, live, liveRefreshVersion,
-                      onClose, onSymbolChange }) {
-  // Any universe key (a ticker list in data/) charts intraday bars.
-  const intraday = market !== 'us' && market !== 'india';
+                      onClose, onSymbolChange, intradayMode }) {
+  // The Intraday tab charts 1m bars from the universe's cache; the Investment
+  // tab charts daily bars from that index's own bar database. The caller knows
+  // which, so it passes the flag rather than relying on the market name.
+  const intraday = !!intradayMode;
   const boxRef = useRef(null);
   const chartRef = useRef(null);
   const menuRef = useRef(null);
@@ -3918,28 +3934,31 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
 }
 
 /* ============================================================== data load */
-// "Data Load" dropdown: index refresh, daily loads, and Intraday-FNO actions.
-//   Refresh Market Index list -> POST /api/refresh-index
-//                                (`pixi run refresh_market_index_list`)
-//   S&P 500 / NIFTY 500        -> daily jobs with per-market progress
-//   Intraday NIFTY 200         -> intraday job with progress
+// "Config" dropdown: index loading, daily loads, and Intraday actions.
+//   Load Universe              -> POST /api/load-indices/jobs
+//                                 (`pixi run load_indices`)
+//   <Index> Incremental Load   -> daily job with per-market progress
+//   Intraday - <u> Incremental -> intraday job with progress
 // Daily market updates are rate-limited; intraday-only updates can run on demand.
 function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
                     intradayWorkersReady, intradayLive, onToggleIntradayLive,
-                    showIntradayWelcome, intradayError, onCloseIntradayWelcome,
-                    intradayRefreshedAt, showMarketWelcome, onCloseMarketWelcome,
-                    intradayUniverse, intradayUniverses }) {
+                    intradayError, intradayRefreshedAt,
+                    intradayUniverse, intradayUniverses, onIndicesLoaded,
+                    dark, onToggleTheme, intradayMaxWorkers, intradayCpuCount,
+                    onIntradayWorkersChange,
+                    investmentSelected, intradaySelected }) {
   const [open, setOpen] = useState(false);
+  // The Logs overlay lives outside the Config menu so closing the menu does
+  // not unmount it.
+  const [logsOpen, setLogsOpen] = useState(false);
   // Jobs are tracked per key so the S&P 500 and NIFTY 500 incremental loads
   // can run at the same time without disabling each other.
   const [busyJobs, setBusyJobs] = useState({});       // { [kind]: true }
   const [progressJobs, setProgressJobs] = useState({}); // { [kind]: 0..100 }
   const [result, setResult] = useState(null);   // { ok, log } | { ok:false, error }
-  const [fnoPromptOpen, setFnoPromptOpen] = useState(false);
-  const [fnoPromptError, setFnoPromptError] = useState(null);
-  // Backend readiness for the first-run flow: the F&O ticker list and the
-  // intraday SQLite cache. Both are detected from disk, so a user who already
-  // generated them resumes at the right step.
+  // Backend readiness for the F&O ticker list and the intraday SQLite cache.
+  // Both are detected from disk, so a user who already generated them resumes
+  // at the right step.
   const [fnoStatus, setFnoStatus] = useState({
     fno_list_ready: false, intraday_cache_ready: false, markets: {},
     universes: {},
@@ -3985,14 +4004,14 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
     }
   };
 
-  // Poll while a first-run prompt or the Data Load menu is open so a step
-  // flips to completed as soon as its file appears on disk.
+  // Poll while the Config menu is open so a step flips to completed as soon
+  // as its file appears on disk.
   useEffect(() => {
-    if (!showIntradayWelcome && !showMarketWelcome && !open) return;
+    if (!open) return;
     loadFnoStatus();
     const id = setInterval(loadFnoStatus, 3000);
     return () => clearInterval(id);
-  }, [showIntradayWelcome, showMarketWelcome, open]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -4034,10 +4053,7 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
     if (!open) return;
     const onDoc = (e) => { if (boxRef.current && !boxRef.current.contains(e.target)) setOpen(false); };
     const onKey = (e) => {
-      if (e.key === 'Escape') {
-        setFnoPromptOpen(false);
-        setOpen(false);
-      }
+      if (e.key === 'Escape') setOpen(false);
     };
     document.addEventListener('mousedown', onDoc);
     document.addEventListener('keydown', onKey);
@@ -4069,79 +4085,29 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
   };
   const isBusy = (kind) => !!busyJobs[kind];
 
-  const run = async (kind, url, okMessage) => {
-    startJob(kind);
+  // "Load Indices": rebuild data/indices/ with every tradable universe.
+  // Runs as a background job so the button can show a live percentage while
+  // the nine lists download, then reports the per-list pass/fail summary.
+  const runLoadIndices = async () => {
+    if (isBusy('load-indices')) return;
+    if (!intradayWorkersReady) {
+      setResult({ ok: false, error: 'Worker settings are still loading. Try again shortly.' });
+      return;
+    }
+    startJob('load-indices');
     setResult(null);
     try {
-      const r = await fetch(url, { method: 'POST' });
-      const body = await readJson(r);
-      setResult(body.ok
-        ? { ok: true, log: body.log || okMessage }
-        : { ok: false, error: body.error || body.log || ('HTTP ' + r.status) });
+      const job = await pollProgressJob(
+        '/api/load-indices/jobs?workers=' + encodeURIComponent(intradayWorkers),
+        value => setJobProgress('load-indices', value));
+      setResult({ ok: !!job.ok, log: job.log, error: job.error || job.log });
+      // The dropdowns read data/indices/, so refresh them right away.
+      if (onIndicesLoaded) onIndicesLoaded();
     } catch (e) {
       setResult({ ok: false, error: String(e.message || e) });
     } finally {
-      endJob(kind);
-      loadLastUpdated();   // the run just moved the timestamp
-    }
-  };
-
-  const runMarketIndexRefresh = (market) => {
-    const name = market === 'us' ? 'S&P 500' : 'NIFTY 500';
-    return run(
-      'index-' + market,
-      '/api/refresh-index?market=' + encodeURIComponent(market),
-      name + ' index list refreshed.');
-  };
-
-  const runFnoRefresh = async () => {
-    if (isBusy('fno')) return;
-    startJob('fno');
-    setFnoPromptError(null);
-    setResult(null);
-    try {
-      const response = await fetch(
-        '/api/refresh-fno-india?workers=' + encodeURIComponent(intradayWorkers),
-        { method: 'POST' });
-      const body = await readJson(response);
-      if (!response.ok || !body.ok) {
-        throw new Error(body.error || body.log || ('HTTP ' + response.status));
-      }
-      // Refreshing the F&O list only rewrites the ticker list. Do not fetch the
-      // table here: that would create an empty cache for a universe the user
-      // has not loaded yet.
-      setResult({ ok: true, log: body.log || 'F&O India list refreshed.' });
-      setFnoPromptOpen(false);
-    } catch (e) {
-      setFnoPromptError(String(e.message || e));
-    } finally {
-      endJob('fno');
-      loadFnoStatus();
-    }
-  };
-
-  // Direct refresh, like the NIFTY 500 index-list button: no prompt, because
-  // the NIFTY 200 constituents come straight from NSE.
-  const runNifty200ListRefresh = async () => {
-    if (isBusy('fno')) return;
-    startJob('fno');
-    setResult(null);
-    try {
-      const response = await fetch(
-        '/api/refresh-nifty200-list?workers=' + encodeURIComponent(intradayWorkers),
-        { method: 'POST' });
-      const body = await readJson(response);
-      if (!response.ok || !body.ok) {
-        throw new Error(body.error || body.log || ('HTTP ' + response.status));
-      }
-      // Same as the F&O refresh: the list changed, the cache did not. Fetching
-      // the table here would create an empty cache for an unloaded universe.
-      setResult({ ok: true, log: body.log || 'NIFTY 200 list refreshed.' });
-    } catch (e) {
-      setResult({ ok: false, error: String(e.message || e) });
-    } finally {
-      endJob('fno');
-      loadFnoStatus();
+      endJob('load-indices');
+      loadLastUpdated();
     }
   };
 
@@ -4206,18 +4172,20 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
     }
   };
 
-  // The incremental load always targets the index selected in the header.
-  const runIntradayIncremental = async () => {
-    if (isBusy('intraday')) return;
+  // Each universe has its own Incremental Load button, so the target is passed
+  // in rather than read from the header selection.
+  const runIntradayIncremental = async (universe) => {
+    const kind = 'intraday-' + universe;
+    if (isBusy(kind)) return;
     if (!intradayWorkersReady) {
       setResult({ ok: false, error: 'Worker settings are still loading. Try again shortly.' });
       return;
     }
-    if (!intradayUniverse) {
+    if (!universe) {
       setResult({ ok: false, error: 'Select an index first.' });
       return;
     }
-    startJob('intraday');
+    startJob(kind);
     setResult(null);
     onIntradayError(null);
     const params = new URLSearchParams({
@@ -4229,18 +4197,20 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
     });
     try {
       const job = await pollProgressJob(
-        '/api/intraday/' + encodeURIComponent(intradayUniverse) + '/jobs?' +
+        '/api/intraday/' + encodeURIComponent(universe) + '/jobs?' +
           params.toString(),
-        value => setJobProgress('intraday', value));
+        value => setJobProgress(kind, value));
       if (!job.data) throw new Error('The intraday update returned no market data.');
-      onIntradayData(job.data);
+      // Only hand the rows to the table when the loaded universe is the one
+      // being displayed; otherwise the grid would show another index's data.
+      if (universe === intradayUniverse) onIntradayData(job.data);
       setResult({ ok: true, log: job.log || 'Intraday data updated.' });
     } catch (e) {
       const message = String(e.message || e);
       setResult({ ok: false, error: message });
       onIntradayError(message);
     } finally {
-      endJob('intraday');
+      endJob(kind);
       loadFnoStatus();
     }
   };
@@ -4269,6 +4239,8 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
     const beam = !!(opts && opts.beam);
     const done = !!(opts && opts.done);
     const locked = !!(opts && opts.locked);
+    // Intraday loads are orange so they read apart from the blue daily ones.
+    const orange = !!(opts && opts.orange);
     const market = kind === 'us' ? 'us' : kind === 'india' ? 'india' : null;
     const countdown = market ? marketCountdown(market) : { enabled: true, text: '' };
     const disabledByCooldown = daily && !!market && !countdown.enabled;
@@ -4290,16 +4262,21 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
                  'border-2 px-3 py-2 text-[14px] font-semibold text-white ' +
                  'transition-colors ' +
                  (locked
-                   ? 'cursor-not-allowed border-border bg-[#2563eb]/30 text-white/50'
+                   ? 'cursor-not-allowed border-border ' +
+                     (orange ? 'bg-[#ea580c]/30 text-white/50' : 'bg-[#2563eb]/30 text-white/50')
                    : disabledByCooldown
-                     ? 'cursor-not-allowed border-border bg-[#2563eb]/40 text-white/60'
+                     ? 'cursor-not-allowed border-border ' +
+                       (orange ? 'bg-[#ea580c]/40 text-white/60' : 'bg-[#2563eb]/40 text-white/60')
                      : done
                        ? 'border-[#22c55e] bg-[#15803d] hover:bg-[#16a34a]'
-                       : 'border-border bg-[#2563eb] hover:bg-[#3b82f6]') +
+                       : orange
+                         ? 'border-border bg-[#ea580c] hover:bg-[#f97316]'
+                         : 'border-border bg-[#2563eb] hover:bg-[#3b82f6]') +
                  (active ? ' cursor-wait opacity-60' : ''),
     },
       active ? h('span', {
-        className: 'absolute inset-y-0 left-0 bg-accent transition-[width] duration-300 ease-linear',
+        className: 'absolute inset-y-0 left-0 transition-[width] duration-300 ease-linear ' +
+                   (orange ? 'bg-[#c2410c]' : 'bg-accent'),
         style: { width: value + '%' },
         'aria-hidden': 'true',
       }) : null,
@@ -4313,39 +4290,6 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
         : done ? '✓ ' + label : label));
   };
 
-  // "2026-11-27T..." -> "27-Nov" for the compact stamp on a refresh button.
-  const fmtShortDate = (iso) => {
-    if (!iso) return '';
-    const d = new Date(iso);
-    if (isNaN(d.getTime())) return '';
-    const mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-                 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.getMonth()];
-    return String(d.getDate()).padStart(2, '0') + '-' + mon;
-  };
-
-  // Refresh buttons: label centered in the button, its own last-refreshed
-  // date right-aligned. The 1fr/auto/1fr grid keeps the label exactly centered
-  // even though the date only occupies the right column.
-  const refreshButton = (kind, label, stamp, onClick, title, extraClass) =>
-    h('button', {
-      type: 'button',
-      onClick,
-      disabled: isBusy(kind),
-      title,
-      className: 'relative grid w-full grid-cols-[1fr_auto_1fr] items-center gap-2 ' +
-                 'overflow-hidden rounded-[8px] border-2 px-3 py-2 text-[14px] ' +
-                 'font-semibold transition-colors disabled:cursor-wait disabled:opacity-60 ' +
-                 (extraClass || 'border-border bg-accent text-on-accent hover:bg-glow'),
-    },
-      h('span', { className: 'relative z-[1] col-start-2 min-w-0 text-center' },
-        isBusy(kind) ? 'Refreshing…' : label),
-      h('span', {
-        title: stamp ? 'Last refreshed' : 'Never refreshed',
-        className: 'relative z-[1] col-start-3 shrink-0 justify-self-end text-right ' +
-                   'text-[14px] font-semibold ' +
-                   (stamp ? 'opacity-80' : 'opacity-50'),
-      }, fmtShortDate(stamp) || '—'));
-
   const sectionHeader = (title, stamp) => h('div', {
     className: 'flex items-center justify-between gap-2 px-1',
   },
@@ -4358,141 +4302,37 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
                  (stamp ? 'text-muted' : 'text-[#ef4444]'),
     }, fmtStamp(stamp)));
 
-  const renderDailyMarketSection = (title, market, refreshLabel, incrementalLabel,
-                                    withEffects) => {
-    const status = (fnoStatus.markets && fnoStatus.markets[market]) || {};
-    const listReady = !!status.list_ready;
-    const tableReady = !!status.table_ready;
-    return h('div', {
-      className: 'mt-1 flex flex-col gap-2 rounded-[10px] border-2 border-border ' +
-                 'bg-surface/70 p-2',
-    },
-      sectionHeader(title, marketStatuses[market] && marketStatuses[market].last_updated),
-      refreshButton(
-        'index-' + market,
-        withEffects && listReady ? '✓ ' + refreshLabel : refreshLabel,
-        refreshStamps['index_' + market],
-        () => runMarketIndexRefresh(market),
-        'Refresh only the ' + title + ' ticker list.',
-        withEffects && listReady
-          ? 'border-[#22c55e] bg-[#15803d] text-white hover:bg-[#16a34a]'
-          : 'border-border bg-accent text-on-accent hover:bg-glow'),
-      incrementalButton(market, incrementalLabel,
-        () => runDailyIncremental(market), true,
-        withEffects
-          ? { beam: listReady && !tableReady, done: tableReady, locked: !listReady }
-          : {}),
-      withEffects && listReady && tableReady ? h('div', {
-        role: 'status',
-        className: 'rounded-[8px] border border-[#22c55e]/50 bg-[#22c55e]/10 px-3 py-2 ' +
-                   'text-center text-[12px] font-semibold leading-relaxed text-[#22c55e]',
-      }, 'Congratulations...! Data is loaded. You can close this prompt and start ' +
-         'exploring the ' + title + ' table') : null);
+  // The Config menu is a flat list of Incremental Load buttons driven by the
+  // header's checkbox selections: one button per checked Investment index and
+  // one per checked Intraday index. Unchecking an index removes its button, so
+  // the menu only ever offers the datasets the user asked to keep current.
+  const incrementalRow = (kind, label, onClick, daily, opts) =>
+    incrementalButton(kind, label, onClick, daily, opts || {});
+
+  // The Investment dropdown's keys are indices file stems ("SNP 500",
+  // "NIFTY 500", "NIFTY 200", ...). The two originals are addressed by their
+  // short market keys so their existing scan databases keep working.
+  const DAILY_KEY_BY_INDEX = { 'SNP 500': 'us', 'NIFTY 500': 'india' };
+  const dailyMarketFor = (indexKey) => DAILY_KEY_BY_INDEX[indexKey] || indexKey;
+
+  const renderDailyMarketSection = (indexKey) => {
+    const market = dailyMarketFor(indexKey);
+    return incrementalRow(
+      market,
+      indexKey + ' - Incremental Load',
+      () => runDailyIncremental(market),
+      true);
   };
 
-  // `withEffects` is true only inside the first-run prompt: the Data Load menu
-  // keeps the plain button styling used by the S&P 500 / NIFTY 500 sections.
-  // The section follows the index selected in the header, so its readiness and
-  // its incremental load always describe that one universe.
-  const renderIntradayFnoSection = (withEffects) => {
-    const universe = intradayUniverse || '';
-    const status = (fnoStatus.universes && fnoStatus.universes[universe]) || {};
-    const listReady = !!status.list_ready;
-    // Step 2 is done once the cache file exists; the list refresh creates it
-    // with an empty schema, and the incremental load fills it with bars.
-    const cacheReady = !!status.cache_ready;
-    const allReady = listReady && cacheReady;
-    const isFno = universe === 'FNO INDIA';
-    return h('div', {
-      className: 'mt-1 flex flex-col gap-2 rounded-[10px] border-2 border-border ' +
-                 'bg-surface/70 p-2',
-    },
-      sectionHeader('Intraday' + (universe ? ' — ' + universe : ''), intradayRefreshedAt),
-      // ---- step 1: build the ticker list (data/<index>.json)
-      refreshButton(
-        'fno',
-        withEffects
-          ? (listReady ? '✓ 1. Refresh ' + universe + ' List'
-                       : '1. Refresh ' + universe + ' List')
-          : 'Refresh ' + (universe || 'Index') + ' List',
-        isFno ? refreshStamps.fno_india : refreshStamps.nifty200_list,
-        () => {
-          if (!isFno) {
-            runNifty200ListRefresh();
-            return;
-          }
-          setFnoPromptError(null);
-          setFnoPromptOpen(true);
-        },
-        listReady
-          ? 'The ' + universe + ' ticker list is ready. Click to rebuild it.'
-          : 'Refresh the ' + universe + ' ticker list.',
-        withEffects && listReady
-          ? 'border-[#22c55e] bg-[#15803d] text-white hover:bg-[#16a34a]'
-          : 'border-border bg-accent text-on-accent hover:bg-glow'),
-      // ---- step 2: download the intraday bars (data/<index>.sqlite3).
-      // In the prompt it stays locked until the list exists, because the
-      // intraday download needs the ticker list.
-      incrementalButton(
-        'intraday',
-        withEffects ? '2. Intrady-' + universe + '-Incremental Load'
-                    : 'Intrady-' + (universe || 'Index') + '-Incremental Load',
-        runIntradayIncremental, false,
-        withEffects
-          ? { beam: listReady && !cacheReady, done: cacheReady, locked: !listReady }
-          : {}),
-      // ---- step 3: optional live feed, unlocked once both files exist
-      withEffects && allReady ? h('div', {
-        role: 'status',
-        className: 'rounded-[8px] border border-[#22c55e]/50 bg-[#22c55e]/10 px-3 py-2 ' +
-                   'text-center text-[12px] font-semibold leading-relaxed text-[#22c55e]',
-      }, 'Congratulations...! Data is loaded, enable optional Live Feed. ' +
-         'You could enable this later from the Data Load menu when needed') : null,
-      h('button', {
-        type: 'button',
-        onClick: () => onToggleIntradayLive(),
-        disabled: isBusy('intraday') || !intradayWorkersReady ||
-                  (withEffects && !allReady),
-        'aria-pressed': intradayLive,
-        title: withEffects && !allReady
-          ? 'Load the ' + universe + ' list and intraday data first.'
-          : intradayLive
-            ? 'Live updates are on. Click to turn them off.'
-            : 'Turn on Live updates and refresh ' + universe + ' data now.',
-        className: 'relative flex w-full items-center justify-between overflow-hidden ' +
-                   'rounded-[8px] border-2 px-3 py-2 text-[14px] font-semibold ' +
-                   'transition-colors disabled:cursor-not-allowed disabled:opacity-60 ' +
-                   (intradayLive
-                     ? 'border-[#ef4444] bg-[#7f1d1d] text-white shadow-[0_0_12px_rgba(239,68,68,.45)]'
-                     : withEffects && !allReady
-                       ? 'border-border bg-[#334155]/50 text-white/60'
-                       : 'border-border bg-[#334155] text-white hover:bg-[#475569]'),
-      },
-        // Menu only: a bright red sweep invites enabling the optional live feed.
-        !withEffects && !intradayLive ? beamOverlay('255,40,40', 2.6, 55) : null,
-        withEffects && allReady && !intradayLive ? beamOverlay('255,255,255') : null,
-        h('span', { className: 'relative z-[1] flex items-center gap-2' },
-          h('span', {
-            'aria-hidden': 'true',
-            className: 'h-2.5 w-2.5 rounded-full ' +
-                       (intradayLive ? 'animate-pulse bg-[#ef4444]' : 'bg-[#94a3b8]'),
-          }),
-          withEffects ? '3. Intrady-' + universe + '-Live'
-                      : 'Intrady-' + (universe || 'Index') + '-Live'),
-        h('span', {
-          className: 'relative z-[1] rounded-full border border-white/30 px-2 py-0.5 text-[10px] ' +
-                     (intradayLive ? 'bg-[#ef4444] text-white' : 'bg-black/20 text-white/70'),
-        }, intradayLive ? 'ON' : 'OFF')));
+  const renderIntradayFnoSection = (universeKey) => {
+    const universe = universeKey || intradayUniverse || '';
+    return incrementalRow(
+      'intraday-' + universe,
+      'Intraday - ' + (universe || 'Index') + ' - Incremental Load',
+      () => runIntradayIncremental(universe),
+      false,
+      { orange: true });
   };
-
-  // Both steps of the daily-market prompt are done: the index list exists and
-  // the scan table has been built. Drives the congratulations message and the
-  // glowing Close button.
-  const marketWelcomeReady = (() => {
-    if (!showMarketWelcome) return false;
-    const status = (fnoStatus.markets && fnoStatus.markets[showMarketWelcome.market]) || {};
-    return !!status.list_ready && !!status.table_ready;
-  })();
 
   // "2026-11-01T17:26:00" -> "01 Nov 2026, 17:26"
   const fmtStamp = (iso) => {
@@ -4506,220 +4346,313 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
            ', ' + p(d.getHours()) + ':' + p(d.getMinutes());
   };
 
-  return h('div', { ref: boxRef, className: 'relative' },
-    h('button', {
-      onClick: () => setOpen(o => !o),
-      title: 'Data load actions',
-      className: 'flex items-center gap-2 rounded-[7px] border-2 border-border bg-[#38bdf8] px-3 py-1.5 ' +
-                 'whitespace-nowrap text-[12px] font-semibold text-[#04140a] transition-colors ' +
-                 'hover:bg-[#7dd3fc]',
-    },
-      'Data Load',
-      h('span', { className: 'text-[9px]' }, open ? '▲' : '▼')),
-    open ? h('div', {
-      className: 'absolute right-0 top-full z-[200] mt-1 w-[420px] max-w-[calc(100vw-24px)] ' +
-                 'overflow-hidden rounded-[10px] ' +
-                 'border-2 border-border bg-surface shadow-[0_12px_32px_rgba(0,0,0,.45)]',
-    },
-      h('div', { className: 'flex flex-col gap-2 px-3 py-3' },
-        renderDailyMarketSection(
-          'USA-S&P 500', 'us', 'Refresh S&P 500 Index List', 'S&P 500 - Incremental Load'),
-        renderDailyMarketSection(
-          'INDIA-NIFTY 500', 'india', 'Refresh NIFTY 500 Index List', 'NIFTY 500 - Incremental Load'),
-        renderIntradayFnoSection(false)),
+  // "2026-12-08T..." -> "8-Dec" for the compact inline stamp.
+  const fmtShortDate = (iso) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    const mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+                 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.getMonth()];
+    return d.getDate() + '-' + mon;
+  };
+
+  return h(React.Fragment, null,
+    h('div', { ref: boxRef, className: 'relative' },
+      h('button', {
+        onClick: () => setOpen(o => !o),
+        title: 'Configuration and data load actions',
+        className: 'flex items-center gap-2 rounded-[7px] border-2 border-border bg-[#38bdf8] px-3 py-1.5 ' +
+                   'whitespace-nowrap text-[12px] font-semibold text-[#04140a] transition-colors ' +
+                   'hover:bg-[#7dd3fc]',
+      },
+        'Config',
+        h('span', { className: 'text-[9px]' }, open ? '▲' : '▼')),
+      open ? h('div', {
+        className: 'absolute right-0 top-full z-[200] mt-1 w-[420px] max-w-[calc(100vw-24px)] ' +
+                   'overflow-hidden rounded-[10px] ' +
+                   'border-2 border-border bg-surface shadow-[0_12px_32px_rgba(0,0,0,.45)]',
+      },
+      h('div', { className: 'flex max-h-[calc(100vh-140px)] flex-col gap-2 overflow-y-auto px-3 py-3' },
+        // ---- top row: theme, timing log, workers. These used to live in the
+        // header; they are settings rather than navigation, so they belong
+        // with the other load controls.
+        h('div', { className: 'flex items-center gap-2' },
+          h('button', {
+            type: 'button',
+            onClick: onToggleTheme,
+            title: dark ? 'Switch to light theme' : 'Switch to dark theme',
+            className: 'theme-btn shrink-0 whitespace-nowrap rounded-[7px] border-2 border-border ' +
+                       'px-3 py-1.5 text-[12px] font-semibold transition-colors',
+          }, dark ? '☀ Light' : '☾ Dark'),
+          h('button', {
+            type: 'button',
+            onClick: () => { setOpen(false); setLogsOpen(true); },
+            title: 'Intraday refresh timings',
+            className: 'flex h-[34px] shrink-0 items-center gap-1.5 rounded-[7px] border-2 border-border ' +
+                       'bg-[#a78bfa] px-3 text-[12px] font-semibold text-[#04140a] transition-colors ' +
+                       'hover:bg-[#c4b5fd]',
+          }, 'Logs'),
+          h('label', {
+            title: intradayCpuCount
+              ? 'Use the selected number of parallel workers for daily downloads, scan processing, and intraday 1-minute updates (' +
+                intradayCpuCount + ' logical CPUs available).'
+              : 'Loading the available logical CPU worker limit.',
+            className: 'ml-auto flex h-[34px] shrink-0 items-center gap-1.5 rounded-[7px] ' +
+                       'border-2 border-border bg-[#fbbf24] px-2.5 text-[12px] font-semibold ' +
+                       'text-[#04140a]',
+          },
+            'Workers',
+            h('select', {
+              value: String(intradayWorkers),
+              onChange: e => onIntradayWorkersChange(Number(e.target.value)),
+              'aria-label': 'Parallel workers',
+              className: 'rounded-[5px] border border-[#04140a]/40 bg-white px-1.5 py-1 ' +
+                         'text-[11px] font-semibold text-[#04140a]',
+            }, Array.from({ length: intradayMaxWorkers }, (_, index) =>
+              h('option', { key: index + 1, value: String(index + 1) }, String(index + 1)))))),
+        // ---- Load Indices: rebuild data/indices/ with every tradable universe.
+        // Sits directly under the settings row, with its last-refreshed date
+        // inline at the button's right end. While running it fills
+        // left-to-right with the job's percentage and carries a bright sweep.
+        h('div', { className: 'flex items-center' },
+          h('button', {
+            type: 'button',
+            onClick: runLoadIndices,
+            disabled: isBusy('load-indices'),
+            role: isBusy('load-indices') ? 'progressbar' : undefined,
+            'aria-valuemin': isBusy('load-indices') ? 0 : undefined,
+            'aria-valuemax': isBusy('load-indices') ? 100 : undefined,
+            'aria-valuenow': isBusy('load-indices')
+              ? (progressJobs['load-indices'] || 0) : undefined,
+            title: 'Delete data/indices/ and reload every index, ETF, commodity, ' +
+                   'crypto and currency list in parallel.',
+            className: 'relative flex w-full items-center justify-center gap-2 ' +
+                       'overflow-hidden rounded-[8px] border-2 border-border px-3 py-2 ' +
+                       'text-[13px] font-semibold transition-colors ' +
+                       'disabled:cursor-wait ' +
+                       (isBusy('load-indices')
+                         ? 'bg-[#a78bfa] text-[#04140a]'
+                         : 'bg-[#a78bfa] text-[#04140a] hover:bg-[#c4b5fd]'),
+          },
+            // Filled portion: grows left-to-right with the job's percentage.
+            isBusy('load-indices') ? h('span', {
+              'aria-hidden': 'true',
+              className: 'absolute inset-y-0 left-0 bg-[#7c3aed] transition-[width] ' +
+                         'duration-300 ease-linear',
+              style: { width: (progressJobs['load-indices'] || 0) + '%' },
+            }) : null,
+            // Bright sweep travelling left-to-right while the job runs.
+            isBusy('load-indices') ? beamOverlay('255,255,255', 2.2, 45) : null,
+            h('span', {
+              className: 'relative z-[1] ' +
+                         (isBusy('load-indices') ? 'font-bold text-[#00ff66]' : ''),
+              style: isBusy('load-indices')
+                ? { textShadow: '0 1px 3px rgba(0,0,0,.85)' } : undefined,
+            }, isBusy('load-indices')
+              ? 'Loading Universe · ' + (progressJobs['load-indices'] || 0) + '%'
+              : 'Load Universe'),
+            // Last-refreshed date, inside the button at its right end and at
+            // the same size as the label.
+            h('span', {
+              title: refreshStamps.load_indices
+                ? 'Last refreshed' : 'Never refreshed',
+              className: 'absolute right-3 top-1/2 z-[1] -translate-y-1/2 ' +
+                         'text-[13px] font-semibold ' +
+                         (refreshStamps.load_indices ? 'opacity-70' : 'text-[#7f1d1d]'),
+            }, fmtShortDate(refreshStamps.load_indices) || '—'))),
+        // One Incremental Load button per checked index, in the order the
+        // header dropdown lists them. Unchecking an index removes its button.
+        (investmentSelected || []).map(indexKey =>
+          h(React.Fragment, { key: 'daily-' + indexKey },
+            renderDailyMarketSection(indexKey))),
+        (intradaySelected || []).map(universeKey =>
+          h(React.Fragment, { key: 'intraday-' + universeKey },
+            renderIntradayFnoSection(universeKey)))),
       result ? h('div', {
         className: 'max-h-[160px] overflow-auto whitespace-pre-wrap break-words ' +
                    'border-t-2 border-border px-3 py-2 font-mono ' +
                    'text-[10px] leading-snug ' + (result.ok ? 'text-accent' : 'text-[#ef4444]'),
-      }, result.ok ? result.log : result.error) : null) : null,
-    fnoPromptOpen ? ReactDOM.createPortal(h('div', {
-      className: 'fixed inset-0 z-[500] flex items-center justify-center bg-black/75 p-4',
-    },
-      h('div', {
-        role: 'dialog',
-        'aria-modal': 'true',
-        'aria-labelledby': 'fno-refresh-title',
-        className: 'w-full max-w-[620px] rounded-[12px] border-2 border-border bg-surface p-5 ' +
-                   'text-ink shadow-[0_0_32px_rgba(0,204,68,.35)]',
-      },
-        h(PromptHeader, {
-          closeButton: h(PromptCloseButton, {
-            onClick: () => setFnoPromptOpen(false),
-            label: 'Close refresh prompt',
-          }),
-        }),
-        h('h2', {
-          id: 'fno-refresh-title',
-          className: 'mb-3 text-center text-[18px] font-bold text-accent',
-        }, 'Refresh FNO INDIA List'),
-        h('p', { className: 'mb-2 text-[14px] leading-relaxed' },
-          'Download the file "',
-          h('a', {
-            href: 'https://www.nseindia.in/all-reports-derivatives#',
-            target: '_blank',
-            rel: 'noreferrer',
-            className: 'font-semibold text-accent underline',
-          }, 'F&O-UDiFF Common Bhavcopy Final'),
-          '" from NSE Derivatives Report. Extract and rename the file to Bhav.csv and ' +
-          'place/overwrite it in the ',
-          h('span', { className: 'font-semibold text-accent' }, 'Trading/data'),
-          ' folder.'),
-        fnoPromptError ? h('div', {
-          role: 'alert',
-          className: 'mb-4 rounded-[8px] border border-[#ef4444]/50 bg-[#ef4444]/10 p-2 ' +
-                     'font-mono text-[12px] text-[#ef4444]',
-        }, fnoPromptError) : null,
-        h('div', {
-          className: 'mt-4 flex flex-col-reverse items-center justify-center gap-2 sm:flex-row',
-        },
-          h('button', {
-            type: 'button',
-            disabled: isBusy('fno'),
-            onClick: () => setFnoPromptOpen(false),
-            className: 'rounded-[8px] border-2 border-border px-4 py-2 text-[14px] ' +
-                       'font-semibold text-ink transition-colors hover:bg-line ' +
-                       (isBusy('fno') ? 'cursor-not-allowed opacity-60' : ''),
-          }, 'Cancel'),
-          h('button', {
-            type: 'button',
-            disabled: isBusy('fno'),
-            onClick: runFnoRefresh,
-            className: 'relative overflow-hidden rounded-[8px] border-2 border-border bg-accent ' +
-                       'px-4 py-2 text-[14px] font-bold text-on-accent shadow-[0_0_16px_rgba(0,204,68,.55)] ' +
-                       'transition-colors hover:bg-glow disabled:cursor-wait disabled:opacity-70',
+      }, result.ok ? result.log : result.error) : null) : null),
+    h(TimingLog, {
+      universe: intradayUniverse,
+      open: logsOpen,
+      onClose: () => setLogsOpen(false),
+    }));
+}
+
+/* ==================================================== index multi-select */
+// A compact dropdown whose every item is a checkbox followed by its label.
+//
+// Two jobs in one control:
+//   * the checkbox decides whether that index is "selected" — selected indices
+//     are the ones the Config menu offers an Incremental Load button for, and
+//     the set is persisted so it survives a reload or a server restart;
+//   * clicking the label makes that index the one the table displays.
+//
+// `selected` is the checked set, `active` the displayed key.
+function IndexCheckboxMenu({ label, title, items, selected, active,
+                             onToggle, onActivate, accent }) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState(null);
+  const boxRef = useRef(null);
+  const menuRef = useRef(null);
+
+  // The header clips its children, so the list is portalled to <body> and
+  // positioned under the trigger. That keeps it above every other layer.
+  const place = () => {
+    const el = boxRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    setPos({ left: Math.round(r.left), top: Math.round(r.bottom + 4) });
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    place();
+    const onDoc = (e) => {
+      const inTrigger = boxRef.current && boxRef.current.contains(e.target);
+      const inMenu = menuRef.current && menuRef.current.contains(e.target);
+      if (!inTrigger && !inMenu) setOpen(false);
+    };
+    const onKey = (e) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('mousedown', onDoc);
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      document.removeEventListener('mousedown', onDoc);
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [open]);
+
+  const checked = new Set(selected || []);
+  const activeItem = (items || []).find(item => item.key === active);
+  const summary = activeItem ? activeItem.label
+    : (items || []).length ? 'Select…' : 'No lists';
+  const count = checked.size;
+
+  const menu = open && pos ? ReactDOM.createPortal(h('div', {
+    ref: menuRef,
+    role: 'listbox',
+    'aria-label': label + ' options',
+    style: { left: pos.left + 'px', top: pos.top + 'px' },
+    // `w-max` sizes the panel to its widest row, so a short list stays narrow
+    // instead of reserving a fixed 230px. `max-w` keeps a long label from
+    // stretching it across the screen.
+    className: 'fixed z-[9000] max-h-[320px] w-max max-w-[280px] overflow-y-auto ' +
+               'rounded-[8px] border-2 border-border bg-surface py-1 ' +
+               'shadow-[0_12px_32px_rgba(0,0,0,.45)]',
+  },
+    (items || []).length
+      ? (items || []).map(item => {
+          const isChecked = checked.has(item.key);
+          const isActive = item.key === active;
+          return h('div', {
+            key: item.key,
+            role: 'option',
+            'aria-selected': isActive ? 'true' : 'false',
+            className: 'flex items-center gap-2 px-2 py-1 ' +
+                       (isActive ? 'bg-accent/15' : 'hover:bg-accent/10'),
           },
-            h('span', {
-              'aria-hidden': 'true',
-              className: 'pointer-events-none absolute inset-y-0 left-0 w-[34%] animate-beam ' +
-                         'rounded-[8px] bg-[linear-gradient(90deg,transparent,rgba(255,255,255,.55)_50%,transparent)] ' +
-                         'shadow-[0_0_18px_rgba(0,255,102,.8)]',
+            h('input', {
+              type: 'checkbox',
+              checked: isChecked,
+              onChange: () => onToggle(item.key),
+              'aria-label': 'Select ' + item.label,
+              className: 'h-3.5 w-3.5 shrink-0 cursor-pointer accent-[#22c55e]',
             }),
-            h('span', { className: 'relative z-[1]' },
-              isBusy('fno')
-                ? 'Refreshing FNO INDIA List…'
-                : 'I confirm that the file is placed and continue refresh'))))),
-      document.body)
-      : null,
-    showIntradayWelcome ? ReactDOM.createPortal(h('div', {
-      className: 'fixed inset-0 z-[450] flex items-center justify-center bg-black/75 p-4',
-    },
-      h('div', {
-        role: 'dialog',
-        'aria-modal': 'true',
-        'aria-labelledby': 'intraday-welcome-title',
-        className: 'w-full max-w-[560px] rounded-[12px] border-2 border-border bg-surface p-5 ' +
-                   'text-ink shadow-[0_0_32px_rgba(0,204,68,.35)]',
+            h('button', {
+              type: 'button',
+              onClick: () => { onActivate(item.key); setOpen(false); },
+              title: 'Show ' + item.label,
+              className: 'min-w-0 truncate whitespace-nowrap text-left text-[11px] ' +
+                         'font-semibold ' +
+                         (isActive ? 'text-accent' : 'text-text') + ' hover:underline',
+            }, item.label));
+        })
+      : h('div', { className: 'px-2 py-1 text-[11px] text-muted' }, 'No lists loaded')),
+    document.body) : null;
+
+  return h(React.Fragment, null,
+    h('div', { ref: boxRef, className: 'relative shrink-0' },
+      h('button', {
+        type: 'button',
+        onClick: () => setOpen(o => !o),
+        title,
+        'aria-label': label,
+        'aria-expanded': open ? 'true' : 'false',
+        'aria-haspopup': 'listbox',
+        className: 'flex max-w-[168px] items-center gap-1 rounded-[5px] border border-white/40 ' +
+                   'px-1.5 py-0.5 text-[11px] font-semibold text-white ' +
+                   'transition-colors hover:border-white/70 ' +
+                   (accent || 'bg-[#0f1f33]'),
       },
-        h(PromptHeader, {
-          closeButton: h(PromptCloseButton, {
-            onClick: () => {
-              onCloseIntradayWelcome();
-              window.location.reload();
-            },
-            glow: fnoStatus.intraday_cache_ready && fnoStatus.fno_list_ready,
-          }),
-        }),
-        h('p', {
-          id: 'intraday-welcome-title',
-          className: 'mb-4 text-center text-[16px] font-semibold leading-relaxed text-ink',
-        },
-          'Welcome as this is your first time you need to load data to begin',
-          h('span', { className: 'mt-1 block text-[13px] font-normal text-[#3b82f6]' },
-            'You could also do this from the Data Load Menu')),
-        intradayError ? h('div', {
-          role: 'alert',
-          className: 'mb-3 rounded-[8px] border border-[#ef4444]/50 bg-[#ef4444]/10 p-2 ' +
-                     'font-mono text-[12px] text-[#ef4444]',
-        }, intradayError) : null,
-        renderIntradayFnoSection(true))),
-      document.body)
-      : null,
-    showMarketWelcome ? ReactDOM.createPortal(h('div', {
-      className: 'fixed inset-0 z-[450] flex items-center justify-center bg-black/75 p-4',
-    },
-      h('div', {
-        role: 'dialog',
-        'aria-modal': 'true',
-        'aria-labelledby': 'market-welcome-title',
-        className: 'w-full max-w-[560px] rounded-[12px] border-2 border-border bg-surface p-5 ' +
-                   'text-ink shadow-[0_0_32px_rgba(0,204,68,.35)]',
-      },
-        h(PromptHeader, {
-          closeButton: h(PromptCloseButton, {
-            onClick: () => {
-              onCloseMarketWelcome();
-              window.location.reload();
-            },
-            glow: marketWelcomeReady,
-          }),
-        }),
-        h('p', {
-          id: 'market-welcome-title',
-          className: 'mb-4 text-center text-[16px] font-semibold leading-relaxed text-ink',
-        },
-          'Welcome as this is your first time you need to load data to begin',
-          h('span', { className: 'mt-1 block text-[13px] font-normal text-[#3b82f6]' },
-            'You could also do this from the Data Load Menu')),
-        renderDailyMarketSection(
-          showMarketWelcome.title, showMarketWelcome.market,
-          showMarketWelcome.refreshLabel, showMarketWelcome.incrementalLabel, true))),
-      document.body)
-      : null);
+        h('span', { className: 'truncate' }, summary),
+        count > 1 ? h('span', {
+          className: 'shrink-0 rounded-full bg-white/25 px-1 text-[9px] leading-[13px]',
+          title: count + ' indices selected',
+        }, String(count)) : null,
+        h('span', { className: 'shrink-0 text-[8px] opacity-80' }, open ? '▲' : '▼'))),
+    menu);
 }
 
 /* ================================================================ header */
-function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
+function Header({ activeTab, onTab, onClear,
                   search, onSearch, dark, onToggleTheme,
                   columns, prefs, onPrefsChange, onResetPrefs,
                   intradayLive, onIntradayLiveChange, intradayWorkers, intradayMaxWorkers,
                   intradayCpuCount, onIntradayWorkersChange, intradayError,
                   intradayWorkersReady, onIntradayData, onIntradayError,
-                  onToggleIntradayLive, showIntradayWelcome,
-                  onCloseIntradayWelcome, intradayRefreshedAt,
-                  showMarketWelcome, onCloseMarketWelcome,
+                  onToggleIntradayLive,
+                  intradayRefreshedAt,
                   intradayUniverse, intradayUniverses, onIntradayUniverseChange,
-                  intradayMarketClosed }) {
+                  intradayMarketClosed, investmentIndex, onInvestmentIndexChange,
+                  indicesCatalogue, onIndicesLoaded,
+                  investmentSelected, onInvestmentToggle,
+                  intradaySelected, onIntradayToggle }) {
   // Market tabs: sized to fill the header bar, with a bright glow on hover.
   // The glow colour is a token so it reads well on both themes.
-  const selectedMarketCount = Object.keys(markets).filter(key => markets[key]).length;
-  const tab = (key, cls, label) => {
-    const checked = markets[key];
-    return h('div', {
-      key: key,
-      className: 'market-tab flex items-center gap-2 whitespace-nowrap rounded-lg px-3 py-1.5 ' +
-                 'transition-all duration-150 ' + cls +
-                 (activeTab === key ? ' is-active' : ''),
-    },
-      h('input', {
-        type: 'checkbox',
-        checked: checked,
-        disabled: checked && selectedMarketCount === 1,
-        onChange: e => onMarketSelectionChange(key, e.target.checked),
-        'aria-label': 'Enable ' + label + ' market tab',
-        className: 'h-4 w-4 cursor-pointer accent-[#00cc44] disabled:cursor-not-allowed',
-      }),
-      h('button', {
-        type: 'button',
-        onClick: () => onTab(key),
-        disabled: !checked,
-        'aria-current': activeTab === key ? 'page' : undefined,
-        className: 'whitespace-nowrap text-[12px] font-bold text-white disabled:cursor-not-allowed',
-      }, label));
-  };
+  // The Investment tab shows one index at a time; the dropdown picks it.
+  // Its options are exactly the lists in data/indices/, so "Load Indices" is
+  // what populates this menu — there is no hard-coded fallback.
+  const INVESTMENT_INDEXES = (indicesCatalogue || [])
+    .map(item => ({ key: item.key, label: item.label || item.key }));
   return h('div', {
     // left (market tabs) | right (controls).
     //
-    // z-[400] keeps the header (and therefore the Columns / Data Load
+    // z-[400] keeps the header (and therefore the Columns / Config
     // dropdowns it owns) above the chart modal, which is z-[300]. The modal
     // starts at top-[72px], so the bar itself never covers the chart — only
     // the dropdowns that hang below it do, which is the intent.
-    className: 'app-header relative sticky top-0 z-[400] flex h-[72px] items-center gap-3 ' +
-               'border-b-2 border-border bg-surface/85 px-5 backdrop-blur-[12px]',
+    className: 'app-header relative sticky top-0 z-[400] flex h-[72px] flex-nowrap items-center gap-3 ' +
+               'bg-surface/85 px-5 backdrop-blur-[12px]',
   },
     // ---- left: market tabs
     h('div', { className: 'app-header-tabs flex h-full min-w-0 flex-1 items-center gap-3 py-2' },
-      tab('us', 'bg-[#1e3a5f]', 'S&P 500'),
-      tab('india', 'bg-[#1a3d1a]', 'NIFTY 500'),
+      h('div', {
+        className: 'market-tab flex items-center gap-2 whitespace-nowrap rounded-lg ' +
+                   'bg-[#1e3a5f] px-3 py-1.5 transition-all duration-150 ' +
+                   (activeTab !== 'nifty200' ? 'is-active' : ''),
+      },
+        h('button', {
+          type: 'button',
+          onClick: () => onTab('investment'),
+          'aria-current': activeTab !== 'nifty200' ? 'page' : undefined,
+          className: 'whitespace-nowrap text-[12px] font-bold text-white',
+        }, 'Investment'),
+        h('div', { className: 'border-l border-white/40 pl-2' },
+          h(IndexCheckboxMenu, {
+            label: 'Investment index',
+            title: 'Check the indices to load, click one to display it',
+            items: INVESTMENT_INDEXES,
+            selected: investmentSelected,
+            active: investmentIndex,
+            onToggle: onInvestmentToggle,
+            onActivate: onInvestmentIndexChange,
+            accent: 'bg-[#0f1f33]',
+          }))),
       h('div', {
         className: 'market-tab relative flex items-center gap-2 whitespace-nowrap rounded-lg ' +
                    'bg-[#1a3d1a] px-3 py-1.5 transition-all duration-150 ' +
@@ -4729,39 +4662,26 @@ function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
                        'shadow-[0_0_14px_rgba(239,68,68,.8)]'
                      : ''),
       },
-        h('input', {
-          type: 'checkbox',
-          checked: markets.intraday,
-          disabled: markets.intraday && selectedMarketCount === 1,
-          onChange: e => onMarketSelectionChange('intraday', e.target.checked),
-          'aria-label': 'Enable Intraday market tab',
-          className: 'relative z-[1] h-4 w-4 cursor-pointer accent-[#00cc44] disabled:cursor-not-allowed',
-        }),
         h('button', {
           type: 'button',
           onClick: () => onTab('nifty200'),
-          disabled: !markets.intraday,
           'aria-current': activeTab === 'nifty200' ? 'page' : undefined,
-          className: 'relative z-[1] whitespace-nowrap text-[12px] font-bold text-white disabled:cursor-not-allowed',
+          className: 'relative z-[1] whitespace-nowrap text-[12px] font-bold text-white',
         }, 'Intraday'),
-        activeTab === 'nifty200' ? h('label', {
-          className: 'relative z-[1] flex cursor-pointer items-center gap-1 border-l border-white/40 pl-2 ' +
-                     'text-[11px] font-semibold text-white',
-          title: 'Index shown in the Intraday table',
-        },
-          h('select', {
-            value: intradayUniverse || '',
-            onChange: e => onIntradayUniverseChange(e.target.value),
-            'aria-label': 'Index',
-            className: 'max-w-[130px] cursor-pointer rounded-[5px] border border-white/40 ' +
-                       'bg-[#0f2a14] px-1.5 py-0.5 text-[11px] font-semibold text-white ' +
-                       'focus:outline-none',
-          },
-            intradayUniverses.length
-              ? intradayUniverses.map(item =>
-                  h('option', { key: item.key, value: item.key }, item.label))
-              : h('option', { value: '' }, 'Index'))) : null,
-        activeTab === 'nifty200' ? h('label', {
+        // The Index dropdown and Live toggle are always visible, so the
+        // Intraday controls never collapse when another tab is active.
+        h('div', { className: 'relative z-[1] border-l border-white/40 pl-2' },
+          h(IndexCheckboxMenu, {
+            label: 'Intraday index',
+            title: 'Check the indices to load, click one to display it',
+            items: intradayUniverses,
+            selected: intradaySelected,
+            active: intradayUniverse,
+            onToggle: onIntradayToggle,
+            onActivate: onIntradayUniverseChange,
+            accent: 'bg-[#0f2a14]',
+          })),
+        h('label', {
           className: 'relative z-[1] flex cursor-pointer items-center gap-1 border-l border-white/40 pl-2 ' +
                      'text-[11px] font-semibold text-white',
         },
@@ -4772,8 +4692,8 @@ function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
             'aria-label': 'Live',
             className: 'h-4 w-4 cursor-pointer accent-[#00cc44]',
           }),
-          'Live') : null,
-        activeTab === 'nifty200' && intradayLive ? h('span', {
+          'Live'),
+        intradayLive ? h('span', {
           title: intradayMarketClosed
             ? 'NSE is closed — Live is serving the cached table and will resume downloading at 09:15 IST.'
             : 'Live intraday updates are active',
@@ -4784,43 +4704,22 @@ function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
                        : 'bg-[#ef4444] shadow-[0_0_8px_rgba(239,68,68,.9)] animate-pulse'),
         }) : null)),
     // ---- right: search / theme / clear filters / column selector
-    h('div', { className: 'app-header-controls flex shrink-0 items-center justify-end gap-2 whitespace-nowrap' },
+    h('div', { className: 'app-header-controls flex shrink-0 flex-nowrap items-center justify-end gap-2 whitespace-nowrap' },
       h('input', {
         type: 'text', value: search, onChange: e => onSearch(e.target.value),
-        placeholder: 'Search ticker or name…',
+        placeholder: 'Search…',
         className: 'w-[220px] shrink rounded-[10px] border-2 border-border bg-surface px-3 py-1.5 text-[13px] ' +
                    'text-ink placeholder:text-muted focus:border-accent focus:outline-none',
       }),
-      h('button', {
-        onClick: onToggleTheme,
-        title: dark ? 'Switch to light theme' : 'Switch to dark theme',
-        className: 'theme-btn shrink-0 whitespace-nowrap rounded-[7px] border-2 border-border px-3 py-1.5 ' +
-                   'text-[12px] font-semibold transition-colors',
-      }, dark ? '☀ Light' : '☾ Dark'),
-      h(TimingLog, { universe: intradayUniverse }),
-      h('label', {
-        title: intradayCpuCount
-          ? 'Use the selected number of parallel workers for daily downloads, scan processing, and intraday 1-minute updates (' +
-            intradayCpuCount + ' logical CPUs available).'
-          : 'Loading the available logical CPU worker limit.',
-        className: 'flex h-[34px] shrink-0 items-center gap-1.5 rounded-[7px] border-2 border-border ' +
-                   'bg-[#fbbf24] px-2.5 text-[12px] font-semibold text-[#04140a]',
-      },
-        'Workers',
-        h('select', {
-          value: String(intradayWorkers),
-          onChange: e => onIntradayWorkersChange(Number(e.target.value)),
-          'aria-label': 'Parallel workers',
-          className: 'rounded-[5px] border border-[#04140a]/40 bg-white px-1.5 py-1 ' +
-                     'text-[11px] font-semibold text-[#04140a]',
-        }, Array.from({ length: intradayMaxWorkers }, (_, index) =>
-          h('option', { key: index + 1, value: String(index + 1) }, String(index + 1))))),
       h(DataLoad, {
         onIntradayData, onIntradayError, intradayWorkers, intradayWorkersReady,
-        intradayLive, onToggleIntradayLive, showIntradayWelcome, intradayError,
-        onCloseIntradayWelcome, intradayRefreshedAt,
-        showMarketWelcome, onCloseMarketWelcome,
+        intradayLive, onToggleIntradayLive, intradayError,
+        intradayRefreshedAt,
         intradayUniverse, intradayUniverses,
+        onIndicesLoaded,
+        dark, onToggleTheme,
+        intradayMaxWorkers, intradayCpuCount, onIntradayWorkersChange,
+        investmentSelected, intradaySelected,
       }),
       h(ColumnSelector, {
         columns, prefs, onChange: onPrefsChange, onReset: onResetPrefs,
@@ -4833,41 +4732,19 @@ function Header({ activeTab, markets, onMarketSelectionChange, onTab, onClear,
 }
 
 /* ============================================================ timing log */
-// "Log" button + bar chart of every intraday refresh: x = job start time,
-// y = seconds it took, with the duration above each bar and the worker count
-// below the axis. The rows are recorded by the backend
-// (data/logs/intraday_timings.json), so they survive a page reload and a
-// server restart.
-function TimingLog({ universe }) {
-  const [open, setOpen] = useState(false);
+// Bar chart of every intraday refresh: x = job start time, y = seconds it
+// took, with the duration above each bar and the worker count below the axis.
+// The rows are recorded by the backend (data/logs/intraday_timings.json), so
+// they survive a page reload and a server restart.
+//
+// Rendered as a full-screen overlay portalled to <body> rather than a
+// dropdown: the Config menu clips its children, and the chart needs the whole
+// viewport to stay readable. `open`/`onClose` are owned by DataLoad so the
+// overlay outlives the menu that opened it.
+function TimingLog({ universe, open, onClose }) {
   const [rows, setRows] = useState([]);
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
-  const boxRef = useRef(null);
-  const panelRef = useRef(null);
-
-  // The panel is wider than the button, so anchoring it to the button can push
-  // it off either edge of the viewport. Measure after opening and clamp it to
-  // the window instead of relying on a fixed left/right anchor.
-  useEffect(() => {
-    if (!open) return;
-    const place = () => {
-      const panel = panelRef.current;
-      const box = boxRef.current;
-      if (!panel || !box) return;
-      const margin = 8;
-      const width = Math.min(760, window.innerWidth - margin * 2);
-      const anchor = box.getBoundingClientRect();
-      const maxLeft = window.innerWidth - width - margin;
-      const left = Math.max(margin, Math.min(anchor.right - width, maxLeft));
-      panel.style.width = width + 'px';
-      panel.style.left = Math.round(left - anchor.left) + 'px';
-      panel.style.right = 'auto';
-    };
-    place();
-    window.addEventListener('resize', place);
-    return () => window.removeEventListener('resize', place);
-  }, [open, rows.length]);
 
   const load = async () => {
     setLoading(true);
@@ -4888,18 +4765,13 @@ function TimingLog({ universe }) {
 
   useEffect(() => { if (open) load(); }, [open, universe]);
 
-  // Close on outside click / Escape.
+  // Escape closes the overlay, as does clicking the dimmed backdrop.
   useEffect(() => {
     if (!open) return;
-    const onDoc = (e) => { if (boxRef.current && !boxRef.current.contains(e.target)) setOpen(false); };
-    const onKey = (e) => { if (e.key === 'Escape') setOpen(false); };
-    document.addEventListener('mousedown', onDoc);
+    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
     document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDoc);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [open]);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
 
   const clear = async () => {
     try {
@@ -4922,7 +4794,7 @@ function TimingLog({ universe }) {
   };
 
   // ---- chart geometry
-  const W = 720, H = 320, PAD_L = 52, PAD_R = 16, PAD_T = 24, PAD_B = 84;
+  const W = 1200, H = 420, PAD_L = 56, PAD_R = 20, PAD_T = 28, PAD_B = 96;
   const plotW = W - PAD_L - PAD_R;
   const plotH = H - PAD_T - PAD_B;
   const maxSeconds = Math.max(1, ...rows.map(r => Number(r.seconds) || 0));
@@ -5007,44 +4879,52 @@ function TimingLog({ universe }) {
       className: 'px-3 py-8 text-center text-[12px] text-muted',
     }, loading ? 'Loading…' : 'No refreshes logged yet. Enable Live to record one.');
 
-  return h('div', { ref: boxRef, className: 'relative' },
-    h('button', {
-      type: 'button',
-      onClick: () => setOpen(o => !o),
-      title: 'Intraday refresh timings',
-      className: 'flex h-[34px] shrink-0 items-center gap-1.5 rounded-[7px] border-2 border-border ' +
-                 'bg-[#a78bfa] px-3 text-[12px] font-semibold text-[#04140a] transition-colors ' +
-                 'hover:bg-[#c4b5fd]',
-    }, 'Log', h('span', { className: 'text-[9px]' }, open ? '▲' : '▼')),
-    open ? h('div', {
-      ref: panelRef,
-      className: 'absolute top-full z-[200] mt-1 w-[760px] max-w-[calc(100vw-24px)] ' +
-                 'overflow-hidden rounded-[10px] border-2 border-border bg-surface ' +
-                 'shadow-[0_12px_32px_rgba(0,0,0,.45)]',
+  if (!open) return null;
+  return ReactDOM.createPortal(h('div', {
+    className: 'fixed inset-0 z-[9000] flex items-center justify-center p-4',
+    role: 'dialog',
+    'aria-modal': 'true',
+    'aria-label': 'Intraday refresh timings',
+  },
+    // Clicking the dimmed backdrop closes the overlay.
+    h('div', {
+      className: 'absolute inset-0 bg-black/70',
+      onClick: onClose,
+    }),
+    h('div', {
+      className: 'relative flex max-h-full w-full max-w-[1280px] flex-col overflow-hidden ' +
+                 'rounded-[12px] border-2 border-border bg-surface ' +
+                 'shadow-[0_24px_64px_rgba(0,0,0,.6)]',
     },
       h('div', {
-        className: 'flex items-center justify-between gap-2 border-b-2 border-border px-3 py-2',
+        className: 'flex shrink-0 items-center justify-between gap-2 border-b-2 border-border px-4 py-2',
       },
-        h('span', { className: 'text-[12px] font-bold text-accent' },
+        h('span', { className: 'text-[13px] font-bold text-accent' },
           'Intraday refresh timings' + (universe ? ' — ' + universe : '')),
         h('div', { className: 'flex items-center gap-2' },
           h('button', {
             type: 'button', onClick: load,
-            className: 'rounded-[6px] border border-border px-2 py-1 text-[11px] ' +
+            className: 'rounded-[6px] border border-border px-2.5 py-1 text-[11px] ' +
                        'font-semibold text-ink hover:bg-line',
           }, loading ? 'Loading…' : 'Refresh'),
           h('button', {
             type: 'button', onClick: clear,
-            className: 'rounded-[6px] border border-[#ef4444]/60 px-2 py-1 text-[11px] ' +
+            className: 'rounded-[6px] border border-[#ef4444]/60 px-2.5 py-1 text-[11px] ' +
                        'font-semibold text-[#ef4444] hover:bg-[#ef4444]/10',
-          }, 'Clear'))),
+          }, 'Clear'),
+          h('button', {
+            type: 'button', onClick: onClose,
+            title: 'Close the log window',
+            className: 'rounded-[6px] border-2 border-[#ef4444] bg-[#ef4444] px-3 py-1 ' +
+                       'text-[11px] font-bold text-white transition-colors hover:bg-[#dc2626]',
+          }, 'Close'))),
       error ? h('div', {
         role: 'alert',
-        className: 'border-b border-[#ef4444]/40 px-3 py-2 font-mono text-[11px] text-[#ef4444]',
+        className: 'shrink-0 border-b border-[#ef4444]/40 px-4 py-2 font-mono text-[11px] text-[#ef4444]',
       }, error) : null,
-      h('div', { className: 'px-2 py-2 text-ink' }, chart),
+      h('div', { className: 'min-h-0 flex-1 overflow-auto px-3 py-3 text-ink' }, chart),
       rows.length ? h('div', {
-        className: 'max-h-[150px] overflow-auto border-t-2 border-border',
+        className: 'max-h-[220px] shrink-0 overflow-auto border-t-2 border-border',
       },
         h('table', { className: 'w-full text-[11px]' },
           h('thead', null, h('tr', { className: 'text-left text-muted' },
@@ -5056,8 +4936,8 @@ function TimingLog({ universe }) {
               h('td', { className: 'px-3 py-1 font-mono' }, fmtTime(r.started_at)),
               h('td', { className: 'px-3 py-1 text-right font-mono' },
                 Number(r.seconds).toFixed(2)),
-              h('td', { className: 'px-3 py-1 text-right font-mono' }, String(r.workers))))))) : null)
-      : null);
+              h('td', { className: 'px-3 py-1 text-right font-mono' }, String(r.workers))))))) : null)),
+    document.body);
 }
 
 /* ================================================================== app */
@@ -5068,7 +4948,21 @@ const MARKET_SELECTION_KEY = 'trading.marketSelection.v1';
 const ACTIVE_INDICATORS_KEY = 'trading.activeIndicators.v1';
 const INTRADAY_WORKERS_KEY = 'trading.intradayWorkers.v1';
 const INTRADAY_UNIVERSE_KEY = 'trading.intradayUniverse.v1';
+const INVESTMENT_INDEX_KEY = 'trading.investmentIndex.v1';
+// The checked sets: which indices the Config menu offers an Incremental Load
+// button for. Persisted so the selection survives a reload or a restart.
+const INVESTMENT_SELECTED_KEY = 'trading.investmentSelected.v1';
+const INTRADAY_SELECTED_KEY = 'trading.intradaySelected.v1';
 const EMPTY_PREFS = { order: [], hidden: [] };
+
+// A persisted list of index keys (empty when nothing was saved yet).
+function loadSelectedIndices(key) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) || 'null');
+    if (!Array.isArray(saved)) return [];
+    return saved.filter(item => typeof item === 'string' && item);
+  } catch { return []; }
+}
 
 function loadIntradayWorkers() {
   try {
@@ -5089,21 +4983,26 @@ function loadActiveIndicators() {
 
 function loadMarketSelection() {
   const fallback = {
-    markets: { us: true, india: true, intraday: false },
-    activeTab: 'us',
+    markets: { investment: true, intraday: false },
+    activeTab: 'investment',
   };
   try {
     const saved = JSON.parse(localStorage.getItem(MARKET_SELECTION_KEY) || 'null');
     if (!saved || typeof saved !== 'object' || !saved.markets) return fallback;
+    // Older builds stored separate `us` / `india` flags; either one means the
+    // single Investment tab is enabled.
+    const investment = saved.markets.investment === true ||
+                       saved.markets.us === true || saved.markets.india === true;
     const markets = {
-      us: saved.markets.us === true,
-      india: saved.markets.india === true,
+      investment,
       intraday: saved.markets.intraday === true,
     };
-    if (!markets.us && !markets.india && !markets.intraday) return fallback;
-    const tabEnabled = (tab) => tab === 'nifty200' ? markets.intraday : markets[tab];
+    if (!markets.investment && !markets.intraday) return fallback;
+    const tabEnabled = (tab) => tab === 'nifty200' ? markets.intraday : markets.investment;
+    // The Investment tab is a single tab now, so any non-intraday value maps
+    // to it. Older builds stored 'us' / 'india' here.
     const activeTab = tabEnabled(saved.activeTab) ? saved.activeTab
-      : markets.us ? 'us' : markets.india ? 'india' : 'nifty200';
+      : markets.investment ? 'investment' : 'nifty200';
     return { markets, activeTab };
   } catch { return fallback; }
 }
@@ -5114,6 +5013,18 @@ function loadIntradayUniverse() {
     const saved = localStorage.getItem(INTRADAY_UNIVERSE_KEY);
     return typeof saved === 'string' && saved ? saved : null;
   } catch { return null; }
+}
+
+// The Investment tab's selected index: 'us' (S&P 500) or 'india' (NIFTY 500),
+// or any key from data/indices/ once "Load Indices" has run.
+function loadInvestmentIndex() {
+  try {
+    const saved = localStorage.getItem(INVESTMENT_INDEX_KEY);
+    if (!saved) return 'us';
+    // Older builds stored the short market keys; the dropdown now lists the
+    // indices file stems, so map them across.
+    return saved === 'us' ? 'SNP 500' : saved === 'india' ? 'NIFTY 500' : saved;
+  } catch { return 'us'; }
 }
 
 function loadPrefs() {
@@ -5127,9 +5038,55 @@ function loadPrefs() {
 function App() {
   const [marketSelection, setMarketSelection] = useState(loadMarketSelection);
   const activeTab = marketSelection.activeTab;
+  // The Investment tab's selected index ('us' = S&P 500, 'india' = NIFTY 500).
+  // Persisted separately so the choice survives a reload.
+  const [investmentIndex, setInvestmentIndex] = useState(loadInvestmentIndex);
+  // The checked sets drive the Config menu's Incremental Load buttons. Both are
+  // persisted, so the indices the user picked are still selected after a reload
+  // or a server restart.
+  const [investmentSelected, setInvestmentSelected] =
+    useState(() => loadSelectedIndices(INVESTMENT_SELECTED_KEY));
+  const [intradaySelected, setIntradaySelected] =
+    useState(() => loadSelectedIndices(INTRADAY_SELECTED_KEY));
+  // Every list in data/indices/, for the Investment dropdown. Reloaded after
+  // "Load Indices" so a newly written list appears without a page refresh.
+  const [indicesCatalogue, setIndicesCatalogue] = useState([]);
+  const loadIndicesCatalogue = async () => {
+    try {
+      const response = await fetch('/api/indices');
+      const body = await readJson(response);
+      if (!response.ok) throw new Error(body.error || ('HTTP ' + response.status));
+      const list = Array.isArray(body.indices) ? body.indices : [];
+      setIndicesCatalogue(list);
+      const keys = list.map(item => item.key);
+      // Older builds stored the short market keys; the dropdown lists the
+      // indices file stems, so map them across once the catalogue is known.
+      const migrate = (key) => key === 'us' ? 'SNP 500'
+        : key === 'india' ? 'NIFTY 500' : key;
+      setInvestmentIndex(current => {
+        const mapped = migrate(current);
+        if (keys.includes(mapped)) return mapped;
+        return keys.includes('SNP 500') ? 'SNP 500' : (keys[0] || mapped);
+      });
+      // First run: nothing checked yet, so seed the set with the index the tab
+      // is about to display. A saved selection is kept, but any key the
+      // catalogue no longer offers (e.g. NIFTY 200, now intraday-only) is
+      // dropped so the badge and the Config buttons stay accurate.
+      setInvestmentSelected(current => {
+        const kept = current.filter(key => keys.includes(key));
+        if (kept.length) return kept;
+        const preferred = keys.includes('SNP 500') ? 'SNP 500' : keys[0];
+        return preferred ? [preferred] : kept;
+      });
+    } catch {
+      setIndicesCatalogue([]);
+    }
+  };
+  useEffect(() => { loadIndicesCatalogue(); }, []);
   const markets = marketSelection.markets;
-  const [usData, setUsData] = useState(null);
-  const [indiaData, setIndiaData] = useState(null);
+  // The Investment tab shows one index at a time; `indexData` is that index's
+  // scan table, loaded by the effect keyed on `investmentIndex`.
+  const [indexData, setIndexData] = useState(null);
   // The Intraday tab shows one universe at a time. The selection is the ticker
   // list's file stem in data/ (e.g. "NIFTY 200") and is persisted, so the tab
   // reopens on the same index after a reload or a server restart.
@@ -5137,10 +5094,6 @@ function App() {
   const [intradayUniverses, setIntradayUniverses] = useState([]);
   const [nifty200Data, setNifty200Data] = useState(null);
   const [intradayInitialLoadDone, setIntradayInitialLoadDone] = useState(false);
-  const [intradayWelcomeDismissed, setIntradayWelcomeDismissed] = useState(false);
-  // Daily markets (USA / India) show the same first-run prompt when their
-  // SNP 500.parquet / NIFTY 500.parquet is missing. Dismissal is tracked per market.
-  const [marketWelcomeDismissed, setMarketWelcomeDismissed] = useState({});
   const [intradayLive, setIntradayLive] = useState(false);
   const [intradayWorkers, setIntradayWorkers] = useState(loadIntradayWorkers);
   const [intradayMaxWorkers, setIntradayMaxWorkers] = useState(16);
@@ -5181,6 +5134,23 @@ function App() {
     try { localStorage.setItem(MARKET_SELECTION_KEY, JSON.stringify(marketSelection)); }
     catch { /* quota / private mode */ }
   }, [marketSelection]);
+
+  useEffect(() => {
+    try { localStorage.setItem(INVESTMENT_INDEX_KEY, investmentIndex); }
+    catch { /* quota / private mode */ }
+  }, [investmentIndex]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(INVESTMENT_SELECTED_KEY, JSON.stringify(investmentSelected));
+    } catch { /* quota / private mode */ }
+  }, [investmentSelected]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(INTRADAY_SELECTED_KEY, JSON.stringify(intradaySelected));
+    } catch { /* quota / private mode */ }
+  }, [intradaySelected]);
 
   useEffect(() => {
     try { localStorage.setItem(ACTIVE_INDICATORS_KEY, JSON.stringify(activeIndicators)); }
@@ -5226,17 +5196,6 @@ function App() {
     return () => { active = false; };
   }, []);
 
-  const updateMarketSelection = (market, checked) => setMarketSelection(current => {
-    const nextMarkets = { ...current.markets, [market]: checked };
-    if (!nextMarkets.us && !nextMarkets.india && !nextMarkets.intraday) return current;
-    const activeMarket = current.activeTab === 'nifty200' ? 'intraday' : current.activeTab;
-    return {
-      markets: nextMarkets,
-      activeTab: nextMarkets[activeMarket] ? current.activeTab
-        : nextMarkets.us ? 'us' : nextMarkets.india ? 'india' : 'nifty200',
-    };
-  });
-
   const tabPrefs = prefs[activeTab] || EMPTY_PREFS;
   const tabFilters = columnFilters[activeTab] || EMPTY_FILTERS;
   const tabSort = columnSort[activeTab] || EMPTY_SORT;
@@ -5273,74 +5232,43 @@ function App() {
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
   }, [dark]);
 
-  const data = activeTab === 'us' ? usData
-    : activeTab === 'nifty200' ? nifty200Data : indiaData;
+  const data = activeTab === 'nifty200' ? nifty200Data : indexData;
   const colIdx = useMemo(() => {
     const m = {}; (data?.columns || []).forEach((c, i) => { m[c.key] = i; }); return m;
   }, [data]);
-  const hasIntradayPrices = useMemo(() => {
-    if (!Array.isArray(nifty200Data?.rows)) return false;
-    const priceIndex = (nifty200Data.columns || []).findIndex(column => column.key === 'price');
-    if (priceIndex < 0) return false;
-    return nifty200Data.rows.some(row => {
-      const price = Array.isArray(row) ? row[priceIndex] : null;
-      return price !== null && price !== undefined && price !== '' &&
-             Number.isFinite(Number(price));
-    });
-  }, [nifty200Data]);
 
-  // First-run prompt for the daily tabs: shown when that market's
-  // SNP 500.parquet / NIFTY 500.parquet is missing (the API answered 404 "no data").
-  const MARKET_WELCOME = {
-    us: {
-      title: 'USA-S&P 500',
-      refreshLabel: 'Refresh S&P 500 Index List',
-      incrementalLabel: 'S&P 500 - Incremental Load',
-    },
-    india: {
-      title: 'INDIA-NIFTY 500',
-      refreshLabel: 'Refresh NIFTY 500 Index List',
-      incrementalLabel: 'NIFTY 500 - Incremental Load',
-    },
-  };
-  const marketWelcome = useMemo(() => {
-    if (activeTab !== 'us' && activeTab !== 'india') return null;
-    if (marketWelcomeDismissed[activeTab]) return null;
-    const marketData = activeTab === 'us' ? usData : indiaData;
-    if (marketData) return null;   // the market's parquet table exists
-    return { market: activeTab, ...MARKET_WELCOME[activeTab] };
-  }, [activeTab, usData, indiaData, marketWelcomeDismissed]);
-
+  // The first paint only needs to release the splash; the table itself is
+  // loaded by the per-index effect below.
   useEffect(() => {
+    setLoading(false);
+  }, []);
+
+  // The Investment tab shows one index at a time, chosen in the header
+  // dropdown. Every index is served by the same endpoint, which reads that
+  // index's own scan table (data/db/<stem>_Table_Data.sqlite3).
+  useEffect(() => {
+    if (!investmentIndex) {
+      setIndexData(null);
+      return;
+    }
+    let active = true;
     (async () => {
-      // A market whose parquet table is missing answers 404 "no data".
-      // That is the first-run case, not an error: the tab shows its welcome
-      // prompt instead, so only real failures surface in the error banner.
-      const loadMarket = async (market) => {
-        const response = await fetch('/api/markets/' + market + '/scan');
-        const body = await readJson(response);
-        if (response.ok) return { data: body, error: null };
-        if (response.status === 404 && body.error === 'no data') {
-          return { data: null, error: null };
-        }
-        return { data: null, error: body.error || ('HTTP ' + response.status) };
-      };
       try {
-        const [us, india] = await Promise.all([loadMarket('us'), loadMarket('india')]);
-        setUsData(us.data);
-        setIndiaData(india.data);
-        const failures = [
-          us.error ? 'US: ' + us.error : null,
-          india.error ? 'India: ' + india.error : null,
-        ].filter(Boolean);
-        if (failures.length) setError('Failed to load data: ' + failures.join('; '));
+        const response = await fetch(
+          '/api/markets/' + encodeURIComponent(investmentIndex) + '/scan');
+        const body = await readJson(response);
+        if (!active) return;
+        if (!response.ok) throw new Error(body.error || ('HTTP ' + response.status));
+        setIndexData(body);
       } catch (e) {
-        setError('Failed to load data: ' + e.message);
-      } finally {
-        setLoading(false);
+        if (active) {
+          setIndexData(null);
+          setError('Failed to load ' + investmentIndex + ': ' + e.message);
+        }
       }
     })();
-  }, []);
+    return () => { active = false; };
+  }, [investmentIndex]);
 
   // The Index dropdown's options: every ticker list in data/, alphabetically.
   useEffect(() => {
@@ -5358,6 +5286,19 @@ function App() {
           const fallback = body.default && list.some(item => item.key === body.default)
             ? body.default : (list[0] && list[0].key) || null;
           return fallback;
+        });
+        // Seed the checked set with the index the tab is about to display, and
+        // drop any saved key that is no longer an intraday universe (the
+        // dropdown is a fixed list, so a stale key would leave an orphan
+        // Incremental Load button with no matching table).
+        setIntradaySelected(current => {
+          const valid = current.filter(key => list.some(item => item.key === key));
+          if (valid.length) return valid;
+          const saved = loadIntradayUniverse();
+          const preferred = saved && list.some(item => item.key === saved) ? saved
+            : body.default && list.some(item => item.key === body.default) ? body.default
+            : (list[0] && list[0].key) || null;
+          return preferred ? [preferred] : valid;
         });
       } catch (e) {
         if (active) setIntradayError(String(e.message || e));
@@ -5430,9 +5371,15 @@ function App() {
 
   // rows = the (sorted) array the grid renders. Its length is the row count
   const switchTab = (t) => {
-    const market = t === 'nifty200' ? 'intraday' : t;
-    if (!markets[market]) return;
     setMarketSelection(current => ({ ...current, activeTab: t }));
+    setSearch('');
+    setChartSymbol(null);
+  };
+  // Picking an index in the Investment dropdown switches the table to it.
+  const selectInvestmentIndex = (key) => {
+    if (!key) return;
+    setInvestmentIndex(key);
+    setMarketSelection(current => ({ ...current, activeTab: 'investment' }));
     setSearch('');
     setChartSymbol(null);
   };
@@ -5442,23 +5389,47 @@ function App() {
     const enabled = typeof next === 'boolean' ? next : !intradayLive;
     setIntradayLive(enabled);
     if (enabled) {
-      setMarketSelection(current => ({
-        markets: { ...current.markets, intraday: true },
-        activeTab: 'nifty200',
-      }));
+      setMarketSelection(current => ({ ...current, activeTab: 'nifty200' }));
       setSearch('');
       setChartSymbol(null);
     }
   };
   // Switching the index reloads the table from that universe's SQLite cache.
+  // Picking an index in the Intraday dropdown also brings the Intraday tab to
+  // the front, so the choice is visible immediately.
   const selectIntradayUniverse = (key) => {
-    if (!key || key === intradayUniverse) return;
+    if (!key) return;
+    setMarketSelection(current => ({ ...current, activeTab: 'nifty200' }));
+    if (key === intradayUniverse) return;
     setIntradayUniverse(key);
     setNifty200Data(null);
     setIntradayInitialLoadDone(false);
     setIntradayError(null);
     setSearch('');
     setChartSymbol(null);
+  };
+  // Checking an index adds it to the Config menu's load buttons; unchecking
+  // removes it. The displayed index is never left unchecked, so the table
+  // always has a matching load button.
+  const toggleInvestmentSelected = (key) => {
+    setInvestmentSelected(current => {
+      const next = current.includes(key)
+        ? current.filter(item => item !== key)
+        : current.concat(key);
+      if (!next.length) return current;
+      if (!next.includes(investmentIndex)) setInvestmentIndex(next[0]);
+      return next;
+    });
+  };
+  const toggleIntradaySelected = (key) => {
+    setIntradaySelected(current => {
+      const next = current.includes(key)
+        ? current.filter(item => item !== key)
+        : current.concat(key);
+      if (!next.length) return current;
+      if (!next.includes(intradayUniverse)) selectIntradayUniverse(next[0]);
+      return next;
+    });
   };
   const clearFilters = () => {
     setSearch('');
@@ -5488,28 +5459,27 @@ function App() {
         ? { paddingBottom: '42px' } : undefined,
     },
       h(Header, {
-        activeTab, markets, onMarketSelectionChange: updateMarketSelection,
-        onTab: switchTab, onClear: clearFilters,
+        activeTab, onTab: switchTab, onClear: clearFilters,
+        investmentIndex, onInvestmentIndexChange: selectInvestmentIndex,
         search, onSearch: setSearch, dark, onToggleTheme: () => setDark(d => !d),
         columns: data ? data.columns : [],
         prefs: tabPrefs, onPrefsChange: updateTabPrefs, onResetPrefs: resetTabPrefs,
-        intradayLive, onIntradayLiveChange: toggleIntradayLive,        intradayWorkers, intradayMaxWorkers, intradayCpuCount,
+        intradayLive, onIntradayLiveChange: toggleIntradayLive,
+        intradayWorkers, intradayMaxWorkers, intradayCpuCount,
         onIntradayWorkersChange: setIntradayWorkers,
         intradayWorkersReady,
         intradayError, onIntradayData: setNifty200Data,
         onIntradayError: setIntradayError,
         onToggleIntradayLive: toggleIntradayLive,
-        showIntradayWelcome: activeTab === 'nifty200' &&
-          intradayInitialLoadDone && !hasIntradayPrices && !intradayWelcomeDismissed,
-        onCloseIntradayWelcome: () => setIntradayWelcomeDismissed(true),
         intradayRefreshedAt: nifty200Data && nifty200Data.refreshed_at
           ? nifty200Data.refreshed_at : null,
         intradayUniverse, intradayUniverses,
         onIntradayUniverseChange: selectIntradayUniverse,
         intradayMarketClosed,
-        showMarketWelcome: marketWelcome,
-        onCloseMarketWelcome: () => setMarketWelcomeDismissed(
-          current => ({ ...current, [activeTab]: true })),
+        indicesCatalogue,
+        onIndicesLoaded: loadIndicesCatalogue,
+        investmentSelected, onInvestmentToggle: toggleInvestmentSelected,
+        intradaySelected, onIntradayToggle: toggleIntradaySelected,
       }),
       loading ? h('div', { className: 'mx-5 mt-4 rounded-[10px] border-2 border-accent/40 bg-accent/[.06] p-3 font-mono text-[13px] text-accent' }, 'Loading…') : null,
       error ? h('div', { className: 'mx-5 mt-4 rounded-[10px] border-2 border-[#ef4444]/50 bg-[#ef4444]/[.06] p-3 font-mono text-[13px] text-[#ef4444]' }, error) : null,
@@ -5527,11 +5497,14 @@ function App() {
           symbol: chartSymbol,
           // The Intraday tab charts the selected universe, so the API receives
           // that list's key instead of the generic tab name.
-          market: activeTab === 'nifty200' ? (intradayUniverse || 'nifty200') : activeTab,
+          market: activeTab === 'nifty200'
+            ? (intradayUniverse || 'nifty200')
+            : (investmentIndex || 'SNP 500'),
           currency: (data && data.currency) || '',
           active: activeIndicators,
           setActive: setActiveIndicators,
           initialInterval: activeTab === 'nifty200' ? '1m' : '1D',
+          intradayMode: activeTab === 'nifty200',
           live: intradayLive,
           liveRefreshVersion: intradayRefreshVersion,
           // The chart is a canvas, so it cannot inherit the CSS tokens. It has

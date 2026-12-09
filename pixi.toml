@@ -10,6 +10,8 @@ channels = ["conda-forge"]
 python = ">=3.14"
 pandas = ">=2.3"
 numpy = ">=2.2"
+# pandas imports pyarrow at startup, so it must stay installed even though the
+# app itself stores everything in SQLite.
 pyarrow = ">=21"
 yfinance = ">=0.2.61"
 fastapi = ">=0.115"
@@ -18,10 +20,11 @@ requests = ">=2.32"
 lxml = ">=6"
 
 [tasks]
-# Step 1_Refresh_Index_list: delete + rebuild the index membership files
-# (SNP 500.json, NIFTY 500.json)
-refresh_market_index_list = "python src/get_data.py --refresh-index"
-# Step 2 + Step 3: prices + indicators (Step 1 is bypassed, cache is reused)
+# Load Indices: rebuild data/indices/ with every tradable universe
+# (S&P 500, NIFTY 500, NIFTY 200, FNO 200, INDIA Indices, INDIA ETF's,
+#  Commodities, Cryptos, Currency)
+load_indices = "python src/get_data.py --load-indices"
+# Step 2 + Step 3: prices + indicators (membership is read from data/indices/)
 update-data = "python src/get_data.py"
 # Single markets
 update-data-us = "python src/get_data.py --usa"
