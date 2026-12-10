@@ -219,7 +219,7 @@ def _read_index_records(path: Path) -> list[dict]:
     Accepts both the envelope "Load Indices" writes (`{"records": [...]}`) and
     a bare list, so a hand-written file still works.
     """
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = json.loads(path.read_text(encoding="utf-8-sig"))
     records = payload.get("records") if isinstance(payload, dict) else payload
     if not isinstance(records, list):
         raise ValueError(f"{path.name} does not contain a record list")
@@ -322,6 +322,7 @@ YAHOO_CURRENCIES = [
 def _write_index_json(stem: str, payload: dict) -> Path:
     """Atomically write one indices/<stem>.json and return its path."""
     path = INDICES_DIR / (stem + ".json")
+    path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(".json.tmp")
     try:
         temp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -643,7 +644,7 @@ def Load_Indices(workers: int | None = None,
             continue
         path = INDICES_DIR / result["file"]
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
             records = payload.get("records")
             if not isinstance(records, list) or not records:
                 raise ValueError("file holds no records")
@@ -659,6 +660,7 @@ def Load_Indices(workers: int | None = None,
     if failed:
         errors_file = "load_indices_errors.json"
         try:
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
             (LOGS_DIR / errors_file).write_text(
                 json.dumps({
                     "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -766,11 +768,16 @@ def _update_last_updated_file(mutate) -> None:
     The USA and India loads can run at the same time, so the write is
     serialised and the file is replaced atomically — otherwise one entry can
     be lost or a reader can see a half-written file.
+
+    The parent folder is re-created on every write: `data/` is git-ignored and
+    a fresh clone (or a user who deleted it) has no `data/logs/` yet, and the
+    module-level mkdir only runs at import time.
     """
     with _LAST_UPDATED_LOCK:
         existing = _read_last_updated_file()
         existing.pop("last_updated", None)   # drop the old global stamp
         mutate(existing)
+        LAST_UPDATED_FILE.parent.mkdir(parents=True, exist_ok=True)
         temp = LAST_UPDATED_FILE.with_suffix(".json.tmp")
         temp.write_text(json.dumps(existing, indent=2), encoding="utf-8")
         temp.replace(LAST_UPDATED_FILE)
@@ -1205,6 +1212,7 @@ def update_prices(market: str, symbols: list[str], force: bool = False,
                 log.info("  %d/%d done", done, len(jobs))
     if results:
         bad = ERROR_DIR / f"fetch_errors_{market}.json"
+        bad.parent.mkdir(parents=True, exist_ok=True)
         bad.write_text(json.dumps(results, indent=2))
         log.warning("[%s] Step 2: %d ticker(s) failed price download — see %s",
                     cfg["label"], len(results), bad)

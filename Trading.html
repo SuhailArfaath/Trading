@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="UTF-8">
@@ -116,6 +116,17 @@
     @keyframes drift        { 0%,100% { opacity:.2;  transform:rotate(45deg) translate3d(0,0,0)     scale(.6); }
                               50%     { opacity:.75; transform:rotate(45deg) translate3d(4px,-9px,0) scale(1); } }
     @keyframes splash-fade  { to { opacity:0; } }
+  }
+
+  /* Slow red pulse used by every progress button: a wide, soft crimson band
+     that drifts left-to-right across the button while a job runs.
+     This must live OUTSIDE the @theme block above. Tailwind only emits the
+     keyframes declared there when an --animate-* variable references them, so
+     a keyframe used only from an inline `animation:` style was dropped and the
+     band sat still. */
+  @keyframes job-beam-travel {
+    from { transform: translateX(-130%); }
+    to   { transform: translateX(330%); }
   }
 
   .intraday-live-sweep::before {
@@ -445,6 +456,227 @@
     .app-header-tabs .market-tab { padding-left: 8px; padding-right: 8px; }
   }
 
+  /* ---- BullBot floating chat ------------------------------------------- */
+  /* The launcher is a draggable puck showing bullbot.png exactly as it is:
+     no crop, no glow, no border. It snaps to the nearest point on any of the
+     four screen edges, and that position is persisted. */
+  .bullbot-launcher {
+    position: fixed;
+    /* Above the panel so the puck stays grabbable even when the panel is
+       clamped over it. */
+    z-index: 9400;
+    cursor: grab;
+    touch-action: none;
+    transition: transform .18s ease;
+    /* The image keeps its own aspect ratio; the box is sized to it. */
+    line-height: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-user-drag: none;
+    /* bullbot.png is landscape (1336x752), so the box is wide and short and
+       the image is never cropped. */
+    width: 120px;
+  }
+  .bullbot-launcher:hover { transform: scale(1.05); }
+  .bullbot-launcher:active { cursor: grabbing; transform: scale(1.02); }
+  .bullbot-launcher img {
+    display: block;
+    width: 100%;
+    height: auto;
+    /* `contain` guarantees the whole image is visible even if the box is
+       resized; nothing is ever cropped. */
+    object-fit: contain;
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-drag: none;
+  }
+
+  /* The panel: a thick border whose colour sweeps around the edge.
+     The ring is painted as a second background layer clipped to the border
+     box, so it survives `overflow: hidden` (a child element would be clipped). */
+  .bullbot-panel {
+    position: fixed;
+    z-index: 9300;
+    display: flex;
+    flex-direction: column;
+    min-width: 300px;
+    min-height: 260px;
+    max-width: calc(100vw - 24px);
+    max-height: calc(100vh - 24px);
+    border-radius: 18px;
+    overflow: hidden;
+    box-shadow: 0 26px 70px rgba(0, 0, 0, .7);
+    border: 5px solid transparent;
+    background:
+      linear-gradient(#0b1220, #0b1220) padding-box,
+      conic-gradient(from var(--bullbot-angle, 0deg),
+        #ff2d95, #a855f7, #22d3ee, #22c55e, #fbbf24, #ff2d95) border-box;
+    animation: bullbot-sweep 4s linear infinite;
+  }
+  @property --bullbot-angle {
+    syntax: '<angle>';
+    initial-value: 0deg;
+    inherits: false;
+  }
+  @keyframes bullbot-sweep { to { --bullbot-angle: 360deg; } }
+
+  /* Resize handles: one per side and one per corner, so the panel can be
+     dragged from any of its eight edges. They sit just inside the 5px border
+     (absolute positioning is relative to the padding box). */
+  .bullbot-grip {
+    position: absolute;
+    z-index: 4;
+    touch-action: none;
+    background: transparent;
+  }
+  .bullbot-grip:hover { background: rgba(255, 255, 255, .12); }
+  .bullbot-grip.n,
+  .bullbot-grip.s { left: 12px; right: 12px; height: 7px; cursor: ns-resize; }
+  .bullbot-grip.n { top: 0; }
+  .bullbot-grip.s { bottom: 0; }
+  .bullbot-grip.e,
+  .bullbot-grip.w { top: 12px; bottom: 12px; width: 7px; cursor: ew-resize; }
+  .bullbot-grip.e { right: 0; }
+  .bullbot-grip.w { left: 0; }
+  .bullbot-grip.ne,
+  .bullbot-grip.nw,
+  .bullbot-grip.se,
+  .bullbot-grip.sw { width: 14px; height: 14px; }
+  .bullbot-grip.ne { top: 0; right: 0; cursor: nesw-resize; }
+  .bullbot-grip.nw { top: 0; left: 0; cursor: nwse-resize; }
+  .bullbot-grip.se { bottom: 0; right: 0; cursor: nwse-resize; }
+  .bullbot-grip.sw { bottom: 0; left: 0; cursor: nesw-resize; }
+
+  .bullbot-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 14px;
+    background: linear-gradient(120deg, #131c33 0%, #1b1230 55%, #0f1a2b 100%);
+    border-bottom: 1px solid rgba(255, 255, 255, .1);
+    flex-shrink: 0;
+  }
+  .bullbot-title {
+    font-size: 15px;
+    font-weight: 800;
+    letter-spacing: .3px;
+    background: linear-gradient(90deg, #22d3ee, #a855f7, #ff2d95);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .bullbot-sub { font-size: 10px; color: #8fa3bf; }
+  .bullbot-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #22c55e;
+    box-shadow: 0 0 8px #22c55e;
+    flex-shrink: 0;
+  }
+  .bullbot-dot.off { background: #f59e0b; box-shadow: 0 0 8px #f59e0b; }
+  .bullbot-close {
+    margin-left: auto;
+    width: 30px; height: 30px;
+    display: flex; align-items: center; justify-content: center;
+    border-radius: 9px;
+    border: 2px solid #ef4444;
+    background: rgba(239, 68, 68, .16);
+    color: #ff6b6b;
+    font-size: 15px;
+    font-weight: 800;
+    line-height: 1;
+    cursor: pointer;
+    transition: background .15s ease, transform .15s ease;
+  }
+  .bullbot-close:hover { background: #ef4444; color: #fff; transform: scale(1.08); }
+
+  .bullbot-log {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background:
+      radial-gradient(900px 320px at 12% -10%, rgba(124, 58, 237, .22), transparent 60%),
+      radial-gradient(700px 300px at 92% 108%, rgba(34, 211, 238, .16), transparent 60%),
+      #0b1220;
+  }
+  .bullbot-msg {
+    max-width: 86%;
+    padding: 9px 12px;
+    border-radius: 13px;
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .bullbot-msg.user {
+    align-self: flex-end;
+    background: linear-gradient(135deg, #2563eb, #7c3aed);
+    color: #fff;
+    border-bottom-right-radius: 4px;
+  }
+  .bullbot-msg.bot {
+    align-self: flex-start;
+    background: rgba(255, 255, 255, .07);
+    border: 1px solid rgba(255, 255, 255, .12);
+    color: #dbe6f5;
+    border-bottom-left-radius: 4px;
+  }
+  .bullbot-msg.bot.offline { border-color: rgba(245, 158, 11, .5); }
+  .bullbot-msg.typing { color: #8fa3bf; font-style: italic; }
+
+  .bullbot-form {
+    display: flex;
+    gap: 8px;
+    align-items: flex-end;
+    padding: 10px 12px 12px;
+    border-top: 1px solid rgba(255, 255, 255, .1);
+    background: #0d1526;
+    flex-shrink: 0;
+  }
+  /* The composer grows with its content, like a chat text area, up to a
+     fraction of the panel height, and only then scrolls. The scrollbar itself
+     is hidden — it is a dark panel, and a white track reads as a glitch. */
+  .bullbot-input {
+    flex: 1;
+    min-width: 0;
+    resize: none;
+    height: auto;
+    min-height: 40px;
+    max-height: 40vh;
+    padding: 10px 12px;
+    border-radius: 11px;
+    border: 1px solid rgba(255, 255, 255, .16);
+    background: rgba(255, 255, 255, .05);
+    color: #e6eefb;
+    font-size: 13px;
+    line-height: 1.45;
+    font-family: inherit;
+    outline: none;
+    overflow-y: auto;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .bullbot-input::-webkit-scrollbar { width: 0; height: 0; display: none; }
+  .bullbot-input:focus { border-color: #22d3ee; box-shadow: 0 0 0 2px rgba(34, 211, 238, .25); }
+  .bullbot-send {
+    width: 44px;
+    height: 40px;
+    flex-shrink: 0;
+    border-radius: 11px;
+    border: none;
+    background: linear-gradient(135deg, #22d3ee, #7c3aed);
+    color: #fff;
+    font-size: 16px;
+    font-weight: 800;
+    cursor: pointer;
+    transition: filter .15s ease;
+  }
+  .bullbot-send:hover { filter: brightness(1.15); }
+  .bullbot-send:disabled { opacity: .45; cursor: not-allowed; }
+
   /* ---- theme toggle button --------------------------------------------- */
   /* Inverted against the current theme: light chip on the dark UI, dark chip
      on the light UI, so it always reads as "switch to the other one". */
@@ -608,6 +840,46 @@
     background-clip: content-box;
   }
   .menu-scroll::-webkit-scrollbar-corner { background: transparent; }
+
+  /* ---- celebration: a 2 s full-screen burst after a load completes ----
+     These live outside @theme on purpose: Tailwind only emits the keyframes
+     that a utility references, and these are driven by inline `animation`
+     styles, so inside @theme they would be dropped. */
+
+  /* Confetti launched from the centre. Each piece gets its own --dx/--dy
+     (where it lands), --spin (total rotation) and --flip (3D tumble), so one
+     keyframe covers every piece and the browser composites it on the GPU.
+     The 3D flip is what makes it read as paper rather than flat dots. */
+  @keyframes celebrate-burst {
+    0%   { opacity:0;
+           transform:translate3d(0,0,0) rotateX(0deg) rotateY(0deg) rotateZ(0deg) scale(.4); }
+    7%   { opacity:1; }
+    70%  { opacity:1; }
+    100% { opacity:0;
+           transform:translate3d(var(--dx), var(--dy), 0)
+                     rotateX(var(--flip)) rotateY(var(--flip)) rotateZ(var(--spin))
+                     scale(1); }
+  }
+  /* A second wave that rains in from above, so the burst has depth and the
+     screen keeps moving after the initial pop. */
+  @keyframes celebrate-rain {
+    0%   { opacity:0; transform:translate3d(0,-14vh,0) rotateX(0deg) rotateZ(0deg); }
+    8%   { opacity:1; }
+    86%  { opacity:1; }
+    100% { opacity:0;
+           transform:translate3d(var(--drift), 106vh, 0)
+                     rotateX(var(--flip)) rotateZ(var(--spin)); }
+  }
+  /* A thin shockwave ring that expands out of the centre. */
+  @keyframes celebrate-ring {
+    0%   { opacity:.9; transform:scale(.05); border-width:14px; }
+    100% { opacity:0;  transform:scale(1);   border-width:1px; }
+  }
+  /* The whole overlay fades out at the end so nothing is left on screen. */
+  @keyframes celebrate-fade {
+    0%, 84% { opacity:1; }
+    100%    { opacity:0; }
+  }
 </style>
 </head>
 
@@ -641,6 +913,38 @@ async function readJson(res) {
 }
 
 /* ================================================================ backend status */
+
+// POST a job endpoint and poll it to completion, reporting 0..100 as it runs.
+// Module-level (used by both App's header Load Universe button and the Config
+// menu) so the two share one implementation.
+async function pollProgressJob(url, onProgress) {
+  const response = await fetch(url, { method: 'POST' });
+  const started = await readJson(response);
+  if (!response.ok || !started.ok || !started.job_id) {
+    throw new Error(started.error || started.log || ('HTTP ' + response.status));
+  }
+
+  let job;
+  do {
+    await new Promise(resolve => setTimeout(resolve, 500));
+    const status = await fetch(
+      '/api/update-data/jobs/' + encodeURIComponent(started.job_id));
+    job = await readJson(status);
+    if (!status.ok) {
+      throw new Error(job.error || job.log || ('HTTP ' + status.status));
+    }
+    if (!Number.isFinite(Number(job.progress))) {
+      throw new Error('The update progress response was invalid.');
+    }
+    onProgress(Math.max(0, Math.min(100, Number(job.progress))));
+    if (job.status !== 'running' &&
+        job.status !== 'completed' && job.status !== 'failed') {
+      throw new Error('The update returned an unknown status.');
+    }
+  } while (job.status === 'running');
+  if (!job.ok) throw new Error(job.error || job.log || 'Incremental load failed.');
+  return job;
+}
 
 // How often the UI asks the backend whether it is alive. Short enough that a
 // restart is noticed within a couple of seconds, long enough to be free.
@@ -3226,9 +3530,30 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
     if (onSymbolChange) onSymbolChange(next);
   };
 
-  // Escape closes the chart.
+  // Keyboard shortcuts: Escape closes the chart, `i` toggles the indicator
+  // menu, `m` toggles the models menu.
+  //
+  // The single-letter keys are ignored while the user is typing (the ticker
+  // search box, the indicator filter, a model name field) and while a modifier
+  // is held, so they never steal a keystroke.
   useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { onClose(); return; }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const el = e.target;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ||
+                 el.isContentEditable)) return;
+      if (e.key === 'i' || e.key === 'I') {
+        e.preventDefault();
+        setMenuOpen(o => !o);
+        // Only one dropdown should be open at a time.
+        setModelsOpen(false);
+      } else if (e.key === 'm' || e.key === 'M') {
+        e.preventDefault();
+        setModelsOpen(o => !o);
+        setMenuOpen(false);
+      }
+    };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [onClose]);
@@ -3933,6 +4258,113 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
         }, error) : null)));
 }
 
+/* ================================================== job progress button */
+// The single visual language for every "run a load" button: Load Universe, the
+// daily Incremental Loads, and the Intraday Incremental Loads.
+//
+// Shared by construction (one component) so they cannot drift apart:
+//   • bold white label at one font size
+//   • a green fill that grows from 0% to 100% as the job reports progress
+//   • a slow red band sweeping left-to-right while the job runs
+//
+// `size` only controls the footprint: 'menu' fills the Config panel width,
+// 'header' is the fixed-size pill that replaces the market tabs on a fresh
+// install.
+const JOB_BUTTON_TEXT = 'text-[13px] font-bold text-white';
+
+function JobProgressButton({ label, onClick, busy, progress, disabled, title,
+                             size, tone, right }) {
+  const pct = Math.max(0, Math.min(100, Number(progress) || 0));
+  const header = size === 'header';
+  // `tone` picks the button's background, and it never changes: clicking does
+  // not recolour the button. Progress is shown only by the green fill that
+  // grows inside it, plus the red band sweeping across to signal execution.
+  const base = tone === 'orange'
+    ? 'bg-[#ea580c]'
+    : tone === 'violet'
+      ? 'bg-[#7c3aed]'
+      : 'bg-[#2563eb]';
+  const hover = busy ? '' : tone === 'orange'
+    ? ' hover:bg-[#f97316]'
+    : tone === 'violet'
+      ? ' hover:bg-[#8b5cf6]'
+      : ' hover:bg-[#3b82f6]';
+  return h('button', {
+    type: 'button',
+    onClick,
+    disabled: disabled || busy,
+    role: busy ? 'progressbar' : undefined,
+    'aria-valuemin': busy ? 0 : undefined,
+    'aria-valuemax': busy ? 100 : undefined,
+    'aria-valuenow': busy ? pct : undefined,
+    title,
+    className: 'relative flex shrink-0 items-center justify-center gap-2 ' +
+               'overflow-hidden border-2 border-border transition-colors ' +
+               'disabled:cursor-wait ' +
+               (header
+                 // The header pill replaces two tabs, so it occupies their
+                 // space (450px ≈ 3x the original 150px pill).
+                 ? 'h-[38px] w-[450px] rounded-[10px] px-4 ' + JOB_BUTTON_TEXT + ' '
+                 : 'w-full rounded-[8px] px-3 py-2 ' + JOB_BUTTON_TEXT + ' ') +
+               base + hover,
+  },
+    // Green progress fill: grows left-to-right from 0% to 100%.
+    busy ? h('span', {
+      'aria-hidden': 'true',
+      className: 'absolute inset-y-0 left-0 bg-[#15803d] ' +
+                 'transition-[width] duration-300 ease-linear',
+      style: { width: pct + '%' },
+    }) : null,
+    // Slow red band sweeping left-to-right while the job runs.
+    busy ? h('span', {
+      'aria-hidden': 'true',
+      className: 'pointer-events-none absolute inset-y-0 left-0 w-[45%]',
+      style: {
+        background: 'linear-gradient(90deg, rgba(239,68,68,0) 0%, ' +
+                    'rgba(239,68,68,.75) 50%, rgba(239,68,68,0) 100%)',
+        animation: 'job-beam-travel 2.6s linear infinite',
+      },
+    }) : null,
+    h('span', {
+      className: 'relative z-[1] min-w-0 whitespace-nowrap',
+      style: busy ? { textShadow: '0 1px 2px rgba(0,0,0,.8)' } : undefined,
+    }, busy ? label + ' · ' + pct + '%' : label),
+    right ? h('span', {
+      className: 'relative z-[1] shrink-0 text-[11px] font-semibold opacity-70',
+    }, right) : null);
+}
+
+/* ================================================== load universe button */
+// The shared "Load Universe" button. Used twice: in the Config menu, and in the
+// header in place of the Investment / Intraday tabs when data/indices/ is empty
+// (nothing is selectable yet, so the only useful action is to load the lists).
+//
+// `size: 'menu'` renders the full-width menu row; `size: 'header'` renders a
+// compact pill that fits the 72px header bar. Both carry the same behaviour:
+// a left-to-right progress fill, a travelling sweep, the live percentage, and
+// the last-refreshed date inside the button at its right end.
+function LoadUniverseButton({ onLoad, busy, progress, stamp, size, title }) {
+  const header = size === 'header';
+  // The header pill omits the stamp: with the tabs replaced by this button
+  // there is no table yet, so the date would be noise.
+  const right = header || !stamp ? null : (() => {
+    const d = new Date(stamp);
+    if (isNaN(d.getTime())) return null;
+    const mon = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][d.getMonth()];
+    return d.getDate() + '-' + mon;
+  })();
+  return h(JobProgressButton, {
+    label: 'Load Universe',
+    onClick: onLoad,
+    busy,
+    progress,
+    title,
+    size,
+    tone: 'violet',
+    right,
+  });
+}
+
 /* ============================================================== data load */
 // "Config" dropdown: index loading, daily loads, and Intraday actions.
 //   Load Universe              -> POST /api/load-indices/jobs
@@ -3946,11 +4378,14 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
                     intradayUniverse, intradayUniverses, onIndicesLoaded,
                     dark, onToggleTheme, intradayMaxWorkers, intradayCpuCount,
                     onIntradayWorkersChange,
-                    investmentSelected, intradaySelected }) {
+                    investmentSelected, intradaySelected, onCelebrate }) {
   const [open, setOpen] = useState(false);
   // The Logs overlay lives outside the Config menu so closing the menu does
   // not unmount it.
   const [logsOpen, setLogsOpen] = useState(false);
+  // Fire the full-screen burst when a load finishes. Kept as a local alias so
+  // the three completion paths read the same.
+  const celebrate = () => { if (onCelebrate) onCelebrate(); };
   // Jobs are tracked per key so the S&P 500 and NIFTY 500 incremental loads
   // can run at the same time without disabling each other.
   const [busyJobs, setBusyJobs] = useState({});       // { [kind]: true }
@@ -4088,6 +4523,9 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
   // "Load Indices": rebuild data/indices/ with every tradable universe.
   // Runs as a background job so the button can show a live percentage while
   // the nine lists download, then reports the per-list pass/fail summary.
+  // On success the whole page reloads: every dropdown, table and stamp is
+  // derived from data/indices/, so a full reload is the only way to guarantee
+  // nothing is left holding a stale list.
   const runLoadIndices = async () => {
     if (isBusy('load-indices')) return;
     if (!intradayWorkersReady) {
@@ -4103,41 +4541,22 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
       setResult({ ok: !!job.ok, log: job.log, error: job.error || job.log });
       // The dropdowns read data/indices/, so refresh them right away.
       if (onIndicesLoaded) onIndicesLoaded();
+      if (job.ok) {
+        // Celebrate, then reload so every tab picks up the new lists. The
+        // reload waits for the burst to finish, otherwise it would cut it off
+        // mid-animation. `?nocache=` busts the HTML cache too.
+        celebrate();
+        setTimeout(() => {
+          window.location.replace(
+            window.location.pathname + '?nocache=' + Date.now());
+        }, CELEBRATION_MS + 150);
+      }
     } catch (e) {
       setResult({ ok: false, error: String(e.message || e) });
     } finally {
       endJob('load-indices');
       loadLastUpdated();
     }
-  };
-
-  const pollProgressJob = async (url, onProgress) => {
-    const response = await fetch(url, { method: 'POST' });
-    const started = await readJson(response);
-    if (!response.ok || !started.ok || !started.job_id) {
-      throw new Error(started.error || started.log || ('HTTP ' + response.status));
-    }
-
-    let job;
-    do {
-      await new Promise(resolve => setTimeout(resolve, 500));
-      const status = await fetch(
-        '/api/update-data/jobs/' + encodeURIComponent(started.job_id));
-      job = await readJson(status);
-      if (!status.ok) {
-        throw new Error(job.error || job.log || ('HTTP ' + status.status));
-      }
-      if (!Number.isFinite(Number(job.progress))) {
-        throw new Error('The update progress response was invalid.');
-      }
-      onProgress(Math.max(0, Math.min(100, Number(job.progress))));
-      if (job.status !== 'running' &&
-          job.status !== 'completed' && job.status !== 'failed') {
-        throw new Error('The update returned an unknown status.');
-      }
-    } while (job.status === 'running');
-    if (!job.ok) throw new Error(job.error || job.log || 'Incremental load failed.');
-    return job;
   };
 
   const runDailyIncremental = async (market) => {
@@ -4164,6 +4583,7 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
         '/api/update-data/jobs?' + params.toString(),
         value => setJobProgress(market, value));
       setResult({ ok: true, log: job.log || 'Market data updated.' });
+      celebrate();
     } catch (e) {
       setResult({ ok: false, error: String(e.message || e) });
     } finally {
@@ -4205,6 +4625,7 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
       // being displayed; otherwise the grid would show another index's data.
       if (universe === intradayUniverse) onIntradayData(job.data);
       setResult({ ok: true, log: job.log || 'Intraday data updated.' });
+      celebrate();
     } catch (e) {
       const message = String(e.message || e);
       setResult({ ok: false, error: message });
@@ -4215,28 +4636,8 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
     }
   };
 
-  // A light pulse that travels left-to-right across a button. Inline styles
-  // keep the gradient/glow working regardless of Tailwind's class scanning.
-  // `strength` scales the gradient and glow, `width` the pulse's share of the
-  // button, so a call site can ask for a brighter/wider sweep.
-  const beamOverlay = (rgb, strength, width) => {
-    const s = strength || 1;
-    return h('span', {
-      'aria-hidden': 'true',
-      className: 'pointer-events-none absolute inset-y-0 left-0 animate-beam rounded-[8px]',
-      style: {
-        width: (width || 28) + '%',
-        background: 'linear-gradient(90deg, transparent, rgba(' + rgb + ',' +
-                    (0.32 * s).toFixed(2) + ') 50%, transparent)',
-        boxShadow: '0 0 ' + Math.round(14 * s) + 'px rgba(' + rgb + ',' +
-                   Math.min(1, 0.45 * s).toFixed(2) + ')',
-      },
-    });
-  };
-
   const incrementalButton = (kind, label, onClick, daily, opts) => {
     const active = isBusy(kind);
-    const beam = !!(opts && opts.beam);
     const done = !!(opts && opts.done);
     const locked = !!(opts && opts.locked);
     // Intraday loads are orange so they read apart from the blue daily ones.
@@ -4245,49 +4646,25 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
     const countdown = market ? marketCountdown(market) : { enabled: true, text: '' };
     const disabledByCooldown = daily && !!market && !countdown.enabled;
     const value = progressJobs[kind] || 0;
-    return h('button', {
+    // Same shell as Load Universe, so every load button shares one look:
+    // bold white label, green 0→100% fill, slow red sweep while running.
+    return h(JobProgressButton, {
+      label: locked ? label
+        : done ? '✓ ' + label
+        : disabledByCooldown ? label + ' · Next in ' + countdown.text
+        : label,
       onClick,
-      disabled: active || disabledByCooldown || locked || !intradayWorkersReady,
-      role: active ? 'progressbar' : undefined,
-      'aria-valuemin': active ? 0 : undefined,
-      'aria-valuemax': active ? 100 : undefined,
-      'aria-valuenow': active ? value : undefined,
+      busy: active,
+      progress: value,
+      disabled: disabledByCooldown || locked || !intradayWorkersReady,
+      tone: orange ? 'orange' : 'blue',
       title: locked
         ? 'Refresh the FNO INDIA List first.'
         : disabledByCooldown
           ? 'Daily candle is current — next update in ' + countdown.text
           : active ? label + ': ' + value + '%'
           : label + ' only, using ' + intradayWorkers + ' worker(s)',
-      className: 'relative flex w-full items-center justify-center overflow-hidden rounded-[8px] ' +
-                 'border-2 px-3 py-2 text-[14px] font-semibold text-white ' +
-                 'transition-colors ' +
-                 (locked
-                   ? 'cursor-not-allowed border-border ' +
-                     (orange ? 'bg-[#ea580c]/30 text-white/50' : 'bg-[#2563eb]/30 text-white/50')
-                   : disabledByCooldown
-                     ? 'cursor-not-allowed border-border ' +
-                       (orange ? 'bg-[#ea580c]/40 text-white/60' : 'bg-[#2563eb]/40 text-white/60')
-                     : done
-                       ? 'border-[#22c55e] bg-[#15803d] hover:bg-[#16a34a]'
-                       : orange
-                         ? 'border-border bg-[#ea580c] hover:bg-[#f97316]'
-                         : 'border-border bg-[#2563eb] hover:bg-[#3b82f6]') +
-                 (active ? ' cursor-wait opacity-60' : ''),
-    },
-      active ? h('span', {
-        className: 'absolute inset-y-0 left-0 transition-[width] duration-300 ease-linear ' +
-                   (orange ? 'bg-[#c2410c]' : 'bg-accent'),
-        style: { width: value + '%' },
-        'aria-hidden': 'true',
-      }) : null,
-      beam && !locked ? beamOverlay('255,255,255') : null,
-      h('span', {
-        className: 'relative z-[1] min-w-0',
-        style: active ? { textShadow: '0 1px 2px rgba(0,0,0,.8)' } : undefined,
-      }, active ? label + ' · ' + value + '%'
-        : locked ? label
-        : disabledByCooldown ? label + ' · Next in ' + countdown.text
-        : done ? '✓ ' + label : label));
+    });
   };
 
   const sectionHeader = (title, stamp) => h('div', {
@@ -4414,52 +4791,18 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
         // Sits directly under the settings row, with its last-refreshed date
         // inline at the button's right end. While running it fills
         // left-to-right with the job's percentage and carries a bright sweep.
+        // Always present here, whether or not the folder currently has lists —
+        // it is the only way to rebuild them.
         h('div', { className: 'flex items-center' },
-          h('button', {
-            type: 'button',
-            onClick: runLoadIndices,
-            disabled: isBusy('load-indices'),
-            role: isBusy('load-indices') ? 'progressbar' : undefined,
-            'aria-valuemin': isBusy('load-indices') ? 0 : undefined,
-            'aria-valuemax': isBusy('load-indices') ? 100 : undefined,
-            'aria-valuenow': isBusy('load-indices')
-              ? (progressJobs['load-indices'] || 0) : undefined,
+          h(LoadUniverseButton, {
+            onLoad: runLoadIndices,
+            busy: isBusy('load-indices'),
+            progress: progressJobs['load-indices'] || 0,
+            stamp: refreshStamps.load_indices,
+            size: 'menu',
             title: 'Delete data/indices/ and reload every index, ETF, commodity, ' +
                    'crypto and currency list in parallel.',
-            className: 'relative flex w-full items-center justify-center gap-2 ' +
-                       'overflow-hidden rounded-[8px] border-2 border-border px-3 py-2 ' +
-                       'text-[13px] font-semibold transition-colors ' +
-                       'disabled:cursor-wait ' +
-                       (isBusy('load-indices')
-                         ? 'bg-[#a78bfa] text-[#04140a]'
-                         : 'bg-[#a78bfa] text-[#04140a] hover:bg-[#c4b5fd]'),
-          },
-            // Filled portion: grows left-to-right with the job's percentage.
-            isBusy('load-indices') ? h('span', {
-              'aria-hidden': 'true',
-              className: 'absolute inset-y-0 left-0 bg-[#7c3aed] transition-[width] ' +
-                         'duration-300 ease-linear',
-              style: { width: (progressJobs['load-indices'] || 0) + '%' },
-            }) : null,
-            // Bright sweep travelling left-to-right while the job runs.
-            isBusy('load-indices') ? beamOverlay('255,255,255', 2.2, 45) : null,
-            h('span', {
-              className: 'relative z-[1] ' +
-                         (isBusy('load-indices') ? 'font-bold text-[#00ff66]' : ''),
-              style: isBusy('load-indices')
-                ? { textShadow: '0 1px 3px rgba(0,0,0,.85)' } : undefined,
-            }, isBusy('load-indices')
-              ? 'Loading Universe · ' + (progressJobs['load-indices'] || 0) + '%'
-              : 'Load Universe'),
-            // Last-refreshed date, inside the button at its right end and at
-            // the same size as the label.
-            h('span', {
-              title: refreshStamps.load_indices
-                ? 'Last refreshed' : 'Never refreshed',
-              className: 'absolute right-3 top-1/2 z-[1] -translate-y-1/2 ' +
-                         'text-[13px] font-semibold ' +
-                         (refreshStamps.load_indices ? 'opacity-70' : 'text-[#7f1d1d]'),
-            }, fmtShortDate(refreshStamps.load_indices) || '—'))),
+          })),
         // One Incremental Load button per checked index, in the order the
         // header dropdown lists them. Unchecking an index removes its button.
         (investmentSelected || []).map(indexKey =>
@@ -4599,6 +4942,81 @@ function IndexCheckboxMenu({ label, title, items, selected, active,
 }
 
 /* ================================================================ header */
+// A live HH:MM:SS counter for the Intraday header. It asks the server for the
+// selected index's exchange session (NSE 09:15-15:30 IST, NYSE 09:30-16:00 ET)
+// and then ticks locally, re-syncing every minute so it never drifts.
+function SessionClock({ universe }) {
+  const [clock, setClock] = useState(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!universe) { setClock(null); return undefined; }
+    let active = true;
+    const load = async () => {
+      try {
+        const response = await fetch(
+          '/api/session-clock?universe=' + encodeURIComponent(universe));
+        const body = await readJson(response);
+        if (active && !body.error) setClock(body);
+      } catch { /* keep the last known clock */ }
+    };
+    load();
+    const id = setInterval(load, 60 * 1000);
+    return () => { active = false; clearInterval(id); };
+  }, [universe]);
+
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  if (!clock) return null;
+
+  const target = new Date(clock.target).getTime();
+  const remaining = Math.max(0, target - now);
+  const total = Math.ceil(remaining / 1000);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  const text = String(hours).padStart(2, '0') + ':' +
+               String(minutes).padStart(2, '0') + ':' +
+               String(seconds).padStart(2, '0');
+
+  const isOpen = clock.state === 'open';
+  const label = isOpen ? 'Closes in' : 'Opens in';
+  const zone = clock.source_market === 'us' ? 'ET' : 'IST';
+
+  // The tooltip must not change while it is open: rewriting `title` every
+  // second makes the browser re-show the native tooltip, which reads as a
+  // flicker. So it carries the fixed session times instead of the countdown —
+  // the live number is already visible in the chip itself.
+  const clockTime = (iso) => {
+    try {
+      return new Intl.DateTimeFormat('en-GB', {
+        hour: '2-digit', minute: '2-digit', hour12: false,
+        timeZone: clock.timezone,
+      }).format(new Date(iso));
+    } catch { return ''; }
+  };
+  const opensAt = clockTime(clock.opens_at);
+  const closesAt = clockTime(clock.closes_at);
+  const title = isOpen
+    ? 'The market is live — it closes at ' + closesAt + ' ' + zone
+    : 'The market is closed — it opens at ' + opensAt + ' ' + zone;
+
+  return h('span', {
+    className: 'relative z-[1] flex h-[21px] items-center gap-1 whitespace-nowrap ' +
+               'rounded-[5px] border px-1.5 text-[10px] font-bold leading-none tabular-nums ' +
+               (isOpen
+                 ? 'border-[#22c55e]/60 bg-[#052e16] text-[#86efac]'
+                 : 'border-white/30 bg-black/30 text-white/80'),
+    title,
+    'aria-label': title,
+  },
+    h('span', { className: 'opacity-70' }, label),
+    h('span', null, text));
+}
+
 function Header({ activeTab, onTab, onClear,
                   search, onSearch, dark, onToggleTheme,
                   columns, prefs, onPrefsChange, onResetPrefs,
@@ -4611,7 +5029,8 @@ function Header({ activeTab, onTab, onClear,
                   intradayMarketClosed, investmentIndex, onInvestmentIndexChange,
                   indicesCatalogue, onIndicesLoaded,
                   investmentSelected, onInvestmentToggle,
-                  intradaySelected, onIntradayToggle }) {
+                  intradaySelected, onIntradayToggle, onCelebrate,
+                  loadUniverse, hasLists }) {
   // Market tabs: sized to fill the header bar, with a bright glow on hover.
   // The glow colour is a token so it reads well on both themes.
   // The Investment tab shows one index at a time; the dropdown picks it.
@@ -4619,6 +5038,9 @@ function Header({ activeTab, onTab, onClear,
   // what populates this menu — there is no hard-coded fallback.
   const INVESTMENT_INDEXES = (indicesCatalogue || [])
     .map(item => ({ key: item.key, label: item.label || item.key }));
+  // Which exchange the displayed intraday universe trades on, so the Live dot
+  // and tooltip name the right session.
+  const marketIsUS = /^(SNP 500|S&P 500)$/.test(String(intradayUniverse || ''));
   return h('div', {
     // left (market tabs) | right (controls).
     //
@@ -4627,10 +5049,28 @@ function Header({ activeTab, onTab, onClear,
     // starts at top-[72px], so the bar itself never covers the chart — only
     // the dropdowns that hang below it do, which is the intent.
     className: 'app-header relative sticky top-0 z-[400] flex h-[72px] flex-nowrap items-center gap-3 ' +
-               'bg-surface/85 px-5 backdrop-blur-[12px]',
+               'bg-bg px-5',
   },
-    // ---- left: market tabs
+    // ---- left: market tabs, or the Load Universe button when data/indices/
+    // is empty. With no lists there is nothing to select in either dropdown,
+    // so the tabs would be dead controls; the only useful action is to load
+    // the lists, so that button takes their place with the same behaviour it
+    // has in the Config menu. Once the folder has JSONs the tabs come back.
     h('div', { className: 'app-header-tabs flex h-full min-w-0 flex-1 items-center gap-3 py-2' },
+      !hasLists ? h(LoadUniverseButton, {
+        onLoad: loadUniverse.onLoad,
+        busy: loadUniverse.busy,
+        progress: loadUniverse.progress,
+        stamp: loadUniverse.stamp,
+        size: 'header',
+        title: 'There are no index lists yet — download every index, ETF, ' +
+               'commodity, crypto and currency list into data/indices/.',
+      }) : null,
+      !hasLists && loadUniverse.error ? h('span', {
+        className: 'truncate text-[11px] font-semibold text-[#ef4444]',
+        title: loadUniverse.error,
+      }, 'Load failed') : null,
+      hasLists ? h(React.Fragment, null,
       h('div', {
         className: 'market-tab flex items-center gap-2 whitespace-nowrap rounded-lg ' +
                    'bg-[#1e3a5f] px-3 py-1.5 transition-all duration-150 ' +
@@ -4693,16 +5133,23 @@ function Header({ activeTab, onTab, onClear,
             className: 'h-4 w-4 cursor-pointer accent-[#00cc44]',
           }),
           'Live'),
+        // Status dot: grey when the universe's exchange is shut (nothing new
+        // is downloading), red while it is trading and Live is pulling bars.
+        // `intradayMarketClosed` is per-universe, so S&P 500 follows the NYSE
+        // session and the Indian lists follow NSE.
         intradayLive ? h('span', {
           title: intradayMarketClosed
-            ? 'NSE is closed — Live is serving the cached table and will resume downloading at 09:15 IST.'
-            : 'Live intraday updates are active',
-          'aria-label': intradayMarketClosed ? 'Market closed' : 'Live recording',
+            ? (marketIsUS
+                ? 'NYSE is closed — Live is serving the cached table and resumes at 09:30 ET.'
+                : 'NSE is closed — Live is serving the cached table and resumes at 09:15 IST.')
+            : 'Market is open — Live intraday updates are running',
+          'aria-label': intradayMarketClosed ? 'Market closed' : 'Market open, live',
           className: 'relative z-[1] h-3 w-3 shrink-0 rounded-full border border-white/50 ' +
                      (intradayMarketClosed
                        ? 'bg-[#94a3b8]'
                        : 'bg-[#ef4444] shadow-[0_0_8px_rgba(239,68,68,.9)] animate-pulse'),
-        }) : null)),
+        }) : null,
+        h(SessionClock, { universe: intradayUniverse }))) : null),
     // ---- right: search / theme / clear filters / column selector
     h('div', { className: 'app-header-controls flex shrink-0 flex-nowrap items-center justify-end gap-2 whitespace-nowrap' },
       h('input', {
@@ -4720,6 +5167,7 @@ function Header({ activeTab, onTab, onClear,
         dark, onToggleTheme,
         intradayMaxWorkers, intradayCpuCount, onIntradayWorkersChange,
         investmentSelected, intradaySelected,
+        onCelebrate,
       }),
       h(ColumnSelector, {
         columns, prefs, onChange: onPrefsChange, onReset: onResetPrefs,
@@ -5035,6 +5483,678 @@ function loadPrefs() {
   } catch { return {}; }
 }
 
+/* ========================================================== celebration */
+// A 2 s full-screen burst shown when a load finishes successfully. It is a
+// portal so it covers the whole viewport regardless of where the Config menu
+// sits, and it is pointer-events-none so it never blocks a click.
+//
+// Two waves give it depth: a centre burst that pops outward, and a rain that
+// falls in from above. Each piece is a real 3D-tumbling rectangle (rotateX +
+// rotateY), which is what separates paper confetti from flat dots.
+//
+// The pieces are generated once per mount (useMemo on `run`), so a re-render
+// mid-animation cannot restart them. `run` is a counter: bumping it replays the
+// effect, which is how two loads in a row each get their own burst.
+const CELEBRATION_MS = 2000;
+// Saturated party palette, plus a few metallics for sparkle.
+const CELEBRATION_COLORS = [
+  '#22c55e', '#38bdf8', '#a78bfa', '#fbbf24', '#f472b6', '#00ff66',
+  '#ffffff', '#f97316', '#06b6d4', '#eab308', '#ec4899', '#4ade80',
+];
+const CELEBRATION_METALLICS = ['#ffd700', '#fff8dc', '#c0c0c0'];
+
+function Celebration({ run, onDone }) {
+  // Deterministic per-run layout: same run id -> same confetti, so a React
+  // re-render during the animation does not reshuffle anything.
+  const { burst, rain } = useMemo(() => {
+    if (!run) return { burst: [], rain: [] };
+    let seed = run * 9301 + 49297;
+    const rand = () => {
+      seed = (seed * 9301 + 49297) % 233280;
+      return seed / 233280;
+    };
+    const pick = (list) => list[Math.floor(rand() * list.length)];
+    // Depth layer: 0 = far (small, dim, slow), 1 = mid, 2 = near (big, bright).
+    const layer = () => {
+      const r = rand();
+      return r < 0.34 ? 0 : r < 0.72 ? 1 : 2;
+    };
+    const LAYER_SCALE = [0.62, 1, 1.45];
+    const LAYER_OPACITY = [0.72, 0.9, 1];
+
+    const makePiece = (i, kind) => {
+      const depth = layer();
+      const scale = LAYER_SCALE[depth];
+      const metallic = rand() > 0.82;
+      const color = metallic ? pick(CELEBRATION_METALLICS) : pick(CELEBRATION_COLORS);
+      // Shape mix: mostly rectangles (paper), some circles, a few thin strips.
+      const shapeRoll = rand();
+      const shape = shapeRoll > 0.86 ? 'circle' : shapeRoll > 0.72 ? 'strip' : 'rect';
+      const baseW = shape === 'strip' ? 3 : 7;
+      const baseH = shape === 'strip' ? 16 : 11;
+      const w = Math.max(2, Math.round((baseW + rand() * 5) * scale));
+      const h = Math.max(3, Math.round((baseH + rand() * 7) * scale));
+
+      const piece = {
+        key: kind + i,
+        width: w,
+        height: h,
+        color,
+        opacity: LAYER_OPACITY[depth],
+        shape,
+        // Metallic pieces get a highlight; paper gets a soft edge.
+        boxShadow: metallic
+          ? '0 0 10px ' + color + ', inset 0 0 4px rgba(255,255,255,.9)'
+          : '0 1px 3px rgba(0,0,0,.45)',
+        // 3D tumble: a full flip on X and Y so the piece turns edge-on mid-flight.
+        flip: Math.round(180 + rand() * 900) + 'deg',
+        spin: Math.round((rand() - 0.5) * 900) + 'deg',
+        delay: Math.round(rand() * (kind === 'burst' ? 90 : 420)),
+        duration: Math.round((kind === 'burst' ? 1250 : 1150) + rand() * 650),
+      };
+
+      if (kind === 'burst') {
+        // Radial launch from the centre, biased outward and slightly downward
+        // so it reads like a party popper rather than a perfect starburst.
+        // The horizontal reach is stretched so the burst fills a wide screen
+        // instead of clustering in the middle.
+        const angle = (i / 96) * Math.PI * 2 + (rand() - 0.5) * 0.5;
+        const reach = (34 + rand() * 30) * (0.7 + depth * 0.3);
+        piece.dx = Math.cos(angle) * reach * 1.45 + 'vmin';
+        piece.dy = (Math.sin(angle) * reach * 0.8 + 14) + 'vmin';
+      } else {
+        // Rain: start anywhere across the width, fall past the bottom edge.
+        piece.left = 1 + rand() * 98 + '%';
+        piece.drift = Math.round((rand() - 0.5) * 34) + 'vw';
+      }
+      return piece;
+    };
+
+    return {
+      burst: Array.from({ length: 110 }, (_, i) => makePiece(i, 'burst')),
+      rain: Array.from({ length: 110 }, (_, i) => makePiece(i, 'rain')),
+    };
+  }, [run]);
+
+  useEffect(() => {
+    if (!run) return;
+    const timer = setTimeout(() => { if (onDone) onDone(); }, CELEBRATION_MS);
+    return () => clearTimeout(timer);
+  }, [run, onDone]);
+
+  if (!run) return null;
+
+  const pieceStyle = (p) => ({
+    width: p.width + 'px',
+    height: p.height + 'px',
+    background: p.color,
+    opacity: p.opacity,
+    borderRadius: p.shape === 'circle' ? '50%' : '1.5px',
+    boxShadow: p.boxShadow,
+    // Preserve the 3D tumble instead of flattening it.
+    transformStyle: 'preserve-3d',
+    willChange: 'transform, opacity',
+    '--flip': p.flip,
+    '--spin': p.spin,
+  });
+
+  return ReactDOM.createPortal(h('div', {
+    className: 'pointer-events-none fixed inset-0 z-[9600] overflow-hidden',
+    'aria-hidden': 'true',
+    style: {
+      perspective: '900px',
+      animation: 'celebrate-fade ' + CELEBRATION_MS + 'ms ease-out forwards',
+    },
+  },
+    // Expanding shockwave ring
+    h('div', {
+      className: 'absolute left-1/2 top-1/2 h-[92vmin] w-[92vmin] -translate-x-1/2 ' +
+                 '-translate-y-1/2 rounded-full border-white/70',
+      style: {
+        borderStyle: 'solid',
+        animation: 'celebrate-ring ' + Math.round(CELEBRATION_MS * 0.62) + 'ms ' +
+                   'cubic-bezier(.1,.7,.3,1) forwards',
+      },
+    }),
+    // Wave 1: centre burst
+    burst.map(p => h('span', {
+      key: p.key,
+      className: 'absolute left-1/2 top-1/2',
+      style: {
+        ...pieceStyle(p),
+        marginLeft: (-p.width / 2) + 'px',
+        marginTop: (-p.height / 2) + 'px',
+        animation: 'celebrate-burst ' + p.duration + 'ms ' +
+                   'cubic-bezier(.12,.62,.28,1) ' + p.delay + 'ms forwards',
+        '--dx': p.dx,
+        '--dy': p.dy,
+      },
+    })),
+    // Wave 2: rain from above
+    rain.map(p => h('span', {
+      key: p.key,
+      className: 'absolute top-0',
+      style: {
+        ...pieceStyle(p),
+        left: p.left,
+        animation: 'celebrate-rain ' + p.duration + 'ms ' +
+                   'cubic-bezier(.3,.1,.6,1) ' + p.delay + 'ms forwards',
+        '--drift': p.drift,
+      },
+    }))), document.body);
+}
+
+/* ============================================================= BullBot */
+// The floating assistant. A draggable puck that snaps to the nearest point on
+// any of the four screen edges and remembers where it was left; clicking it
+// opens a chat panel whose border is a sweeping rainbow. Answers come from
+// AI/deepagent.py, which uses the user's existing VS Code GitHub login.
+const BULLBOT_POS_KEY = 'trading.bullbotPos.v1';
+const BULLBOT_OPEN_KEY = 'trading.bullbotOpen.v1';
+const BULLBOT_SIZE_KEY = 'trading.bullbotSize.v1';
+
+// The puck's resting place: which edge it is docked to, and how far along that
+// edge it sits (0..1). `edge` is one of top/right/bottom/left. The default is
+// the middle of the top edge.
+function loadBullbotPos() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(BULLBOT_POS_KEY) || 'null');
+    if (saved && typeof saved === 'object' &&
+        ['top', 'right', 'bottom', 'left'].includes(saved.edge)) {
+      const t = Number(saved.t);
+      return { edge: saved.edge, t: Number.isFinite(t) ? Math.min(1, Math.max(0, t)) : 0.5 };
+    }
+  } catch { /* fall through to the default */ }
+  return { edge: 'top', t: 0.5 };
+}
+
+// The panel's saved size and position. `x`/`y` are absolute viewport
+// coordinates; they stay null until the user resizes, so the panel keeps
+// following the puck until then.
+//
+// On a first run there is nothing saved, so the panel opens as a wide
+// landscape rectangle in the middle of the screen. That default is written
+// back to storage immediately, so every later load restores whatever the user
+// left behind instead of re-centring.
+function bullbotDefaultSize() {
+  const pad = 18;
+  const w = Math.max(300, Math.min(Math.round(window.innerWidth * 0.81), window.innerWidth - pad * 2));
+  const h = Math.max(260, Math.min(Math.round(window.innerHeight * 0.66), window.innerHeight - pad * 2));
+  return {
+    w,
+    h,
+    x: Math.round((window.innerWidth - w) / 2),
+    y: Math.round((window.innerHeight - h) / 2),
+  };
+}
+
+function loadBullbotSize() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(BULLBOT_SIZE_KEY) || 'null');
+    if (saved && Number.isFinite(saved.w) && Number.isFinite(saved.h)) {
+      return {
+        w: Math.max(300, Math.min(saved.w, window.innerWidth - 24)),
+        h: Math.max(260, Math.min(saved.h, window.innerHeight - 24)),
+        x: Number.isFinite(saved.x) ? saved.x : null,
+        y: Number.isFinite(saved.y) ? saved.y : null,
+      };
+    }
+  } catch { /* fall through */ }
+  return bullbotDefaultSize();
+}
+
+// Where the puck sits for a given edge + offset. `size` is the puck's own box,
+// so the maths works for any image aspect ratio. The puck hugs the edge: 3px
+// on the top and left, 4px on the right and bottom.
+function bullbotPuckStyle(pos, size) {
+  const pad = 4;
+  const padTopLeft = 3;
+  const w = size.w || 120;
+  const h = size.h || 68;
+  const t = pos.t;
+  switch (pos.edge) {
+    case 'top':
+      return { left: Math.round(t * (window.innerWidth - w)) + 'px', top: padTopLeft + 'px' };
+    case 'bottom':
+      return { left: Math.round(t * (window.innerWidth - w)) + 'px',
+               top: Math.round(window.innerHeight - h - pad) + 'px' };
+    case 'left':
+      return { left: padTopLeft + 'px', top: Math.round(t * (window.innerHeight - h)) + 'px' };
+    default:
+      return { left: Math.round(window.innerWidth - w - pad) + 'px',
+               top: Math.round(t * (window.innerHeight - h)) + 'px' };
+  }
+}
+
+// The panel opens beside the puck, clamped so it never leaves the viewport.
+// Once the user has resized it, `size.x`/`size.y` pin it in place instead.
+function bullbotPanelStyle(pos, size, puck) {
+  const pad = 18;
+  const gap = 14;
+  const w = size.w;
+  const h = size.h;
+  const maxLeft = Math.max(pad, window.innerWidth - w - pad);
+  const maxTop = Math.max(pad, window.innerHeight - h - pad);
+
+  let left;
+  let top;
+  if (Number.isFinite(size.x) && Number.isFinite(size.y)) {
+    left = size.x;
+    top = size.y;
+  } else {
+    const pw = (puck && puck.w) || 120;
+    const ph = (puck && puck.h) || 68;
+    const spot = bullbotPuckStyle(pos, { w: pw, h: ph });
+    const puckX = parseFloat(spot.left);
+    const puckY = parseFloat(spot.top);
+    if (pos.edge === 'top') {
+      top = puckY + ph + gap;
+      left = puckX + pw / 2 - w / 2;
+    } else if (pos.edge === 'bottom') {
+      top = puckY - h - gap;
+      left = puckX + pw / 2 - w / 2;
+    } else if (pos.edge === 'left') {
+      left = puckX + pw + gap;
+      top = puckY + ph / 2 - h / 2;
+    } else {
+      left = puckX - w - gap;
+      top = puckY + ph / 2 - h / 2;
+    }
+  }
+  return {
+    left: Math.round(Math.min(Math.max(pad, left), maxLeft)) + 'px',
+    top: Math.round(Math.min(Math.max(pad, top), maxTop)) + 'px',
+    width: w + 'px',
+    height: h + 'px',
+  };
+}
+
+// Which edge a dropped puck is nearest, and where along it.
+function bullbotSnap(cx, cy, size) {
+  const w = size.w || 120;
+  const h = size.h || 68;
+  const distances = {
+    top: cy,
+    bottom: window.innerHeight - (cy + h),
+    left: cx,
+    right: window.innerWidth - (cx + w),
+  };
+  const edge = Object.keys(distances).reduce(
+    (best, key) => (distances[key] < distances[best] ? key : best), 'top');
+  let t;
+  if (edge === 'top' || edge === 'bottom') {
+    t = (cx - w / 2) / Math.max(1, window.innerWidth - w);
+  } else {
+    t = (cy - h / 2) / Math.max(1, window.innerHeight - h);
+  }
+  return { edge, t: Math.min(1, Math.max(0, t)) };
+}
+
+function BullBot({ context }) {
+  const [pos, setPos] = useState(loadBullbotPos);
+  const [size, setSize] = useState(loadBullbotSize);
+  const [open, setOpen] = useState(() => {
+    try {
+      const saved = localStorage.getItem(BULLBOT_OPEN_KEY);
+      // On a first run there is no saved state, so the panel opens by itself
+      // to introduce the assistant.
+      return saved === null ? true : saved === '1';
+    } catch { return true; }
+  });
+  const [drag, setDrag] = useState(null);   // {x, y} while dragging
+  const [puckSize, setPuckSize] = useState({ w: 120, h: 68 });
+  const [messages, setMessages] = useState([]);
+  const [draft, setDraft] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState(null);
+  const puckRef = useRef(null);
+  const logRef = useRef(null);
+  const inputRef = useRef(null);
+  const dragRef = useRef(null);
+  const resizeRef = useRef(null);
+
+  // Persist the dock position, the panel size, and the open/closed state.
+  useEffect(() => {
+    try { localStorage.setItem(BULLBOT_POS_KEY, JSON.stringify(pos)); }
+    catch { /* quota / private mode */ }
+  }, [pos]);
+  useEffect(() => {
+    try { localStorage.setItem(BULLBOT_SIZE_KEY, JSON.stringify(size)); }
+    catch { /* quota / private mode */ }
+  }, [size]);
+  useEffect(() => {
+    try { localStorage.setItem(BULLBOT_OPEN_KEY, open ? '1' : '0'); }
+    catch { /* quota / private mode */ }
+  }, [open]);
+
+  // Measure the puck once so the edge maths uses its real aspect ratio.
+  useEffect(() => {
+    const el = puckRef.current;
+    if (!el) return;
+    const measure = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width && r.height) setPuckSize({ w: r.width, h: r.height });
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, []);
+
+  // Re-place the puck and clamp the panel when the window changes size.
+  useEffect(() => {
+    const onResize = () => {
+      setSize(current => ({
+        w: Math.min(current.w, window.innerWidth - 24),
+        h: Math.min(current.h, window.innerHeight - 24),
+      }));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Keyboard shortcuts: `c` toggles the chat, Escape closes it.
+  //
+  // Both are ignored while the user is typing (input, textarea, or any
+  // contenteditable) and while a modifier is held, so `c` still types a "c"
+  // in the search box and Ctrl+C still copies.
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const el = e.target;
+      const typing = el && (
+        el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ||
+        el.isContentEditable);
+      if (typing) return;
+
+      if (e.key === 'Escape') {
+        setOpen(false);
+        return;
+      }
+      if (e.key === 'c' || e.key === 'C') {
+        // Never swallow the key if something else has already handled it.
+        if (e.defaultPrevented) return;
+        e.preventDefault();
+        setOpen(o => !o);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Ask the backend who we are, once, so the header can show the login.
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const response = await fetch('/api/chat/status');
+        const body = await readJson(response);
+        if (active) setStatus(body);
+      } catch { if (active) setStatus({ connected: false }); }
+    })();
+    return () => { active = false; };
+  }, []);
+
+  // Keep the newest message in view.
+  useEffect(() => {
+    const el = logRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages, busy]);
+
+  // Grow the composer with its content, like a chat text area, and shrink it
+  // back when text is deleted. The CSS max-height caps the growth.
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = el.scrollHeight + 'px';
+  }, [draft, open]);
+
+  // ---- dragging: follow the pointer, then snap to the nearest edge
+  const onPointerDown = (e) => {
+    if (e.button !== 0) return;
+    const rect = puckRef.current.getBoundingClientRect();
+    dragRef.current = { dx: e.clientX - rect.left, dy: e.clientY - rect.top, moved: false };
+    setDrag({ x: rect.left, y: rect.top });
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+  const onPointerMove = (e) => {
+    const d = dragRef.current;
+    if (!d) return;
+    d.moved = true;
+    setDrag({ x: e.clientX - d.dx, y: e.clientY - d.dy });
+  };
+  const onPointerUp = (e) => {
+    const d = dragRef.current;
+    dragRef.current = null;
+    if (!d) return;
+    try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* already released */ }
+    // A click (no movement) toggles the panel; a drag re-docks the puck.
+    if (!d.moved) { setDrag(null); setOpen(current => !current); return; }
+    const rect = puckRef.current.getBoundingClientRect();
+    setPos(bullbotSnap(rect.left + rect.width / 2, rect.top + rect.height / 2, puckSize));
+    setDrag(null);
+  };
+
+  // ---- resizing: drag any of the eight edges/corners
+  const onResizeDown = (dir) => (e) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const rect = e.currentTarget.parentElement.getBoundingClientRect();
+    resizeRef.current = {
+      dir,
+      x: e.clientX,
+      y: e.clientY,
+      left: rect.left,
+      top: rect.top,
+      w: rect.width,
+      h: rect.height,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+  const onResizeMove = (e) => {
+    const r = resizeRef.current;
+    if (!r) return;
+    const dx = e.clientX - r.x;
+    const dy = e.clientY - r.y;
+    const pad = 18;
+    const minW = 300;
+    const minH = 260;
+    // Work from the panel's live rect so the edge opposite the one being
+    // dragged never moves.
+    let left = r.left;
+    let top = r.top;
+    let w = r.w;
+    let h = r.h;
+
+    if (r.dir.includes('e')) {
+      w = Math.min(r.w + dx, window.innerWidth - r.left - pad);
+    } else if (r.dir.includes('w')) {
+      const grow = Math.min(dx, r.w - minW);
+      w = r.w - grow;
+      left = r.left + grow;
+      // If the panel would cross the left edge, stop it there and give the
+      // lost width back so the right edge stays put.
+      if (left < pad) { w -= pad - left; left = pad; }
+    }
+    if (r.dir.includes('s')) {
+      h = Math.min(r.h + dy, window.innerHeight - r.top - pad);
+    } else if (r.dir.includes('n')) {
+      const grow = Math.min(dy, r.h - minH);
+      h = r.h - grow;
+      top = r.top + grow;
+      if (top < pad) { h -= pad - top; top = pad; }
+    }
+    setSize({
+      w: Math.round(Math.max(minW, w)),
+      h: Math.round(Math.max(minH, h)),
+      x: Math.round(Math.max(pad, left)),
+      y: Math.round(Math.max(pad, top)),
+    });
+  };
+  const onResizeUp = (e) => {
+    resizeRef.current = null;
+    try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* already released */ }
+  };
+
+  const send = async () => {
+    const text = draft.trim();
+    if (!text || busy) return;
+    const history = messages.map(m => ({ role: m.role, content: m.text }));
+    setMessages(current => current.concat([{ role: 'user', text }]));
+    setDraft('');
+    setBusy(true);
+    try {
+      const response = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: text, history, context }),
+      });
+      const body = await readJson(response);
+      const answer = body.answer || body.error || 'No answer came back.';
+      setMessages(current => current.concat([{
+        role: 'assistant', text: answer, offline: !!body.offline,
+      }]));
+    } catch (e) {
+      setMessages(current => current.concat([{
+        role: 'assistant', text: 'Could not reach the assistant: ' + e.message,
+        offline: true,
+      }]));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onKeyDown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+  };
+
+  const puckStyle = drag
+    ? { left: drag.x + 'px', top: drag.y + 'px' }
+    : bullbotPuckStyle(pos, puckSize);
+
+  return h(React.Fragment, null,
+    h('div', {
+      ref: puckRef,
+      className: 'bullbot-launcher',
+      style: puckStyle,
+      role: 'button',
+      tabIndex: 0,
+      title: 'BullBot - drag me to any edge, click to open or close',
+      'aria-label': open ? 'Close BullBot chat' : 'Open BullBot chat',
+      onPointerDown,
+      onPointerMove,
+      onPointerUp,
+      onKeyDown: (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setOpen(current => !current); }
+      },
+    },
+      h('img', { src: '/AI/bullbot.png', alt: 'BullBot', draggable: false })),
+    open ? h('div', {
+      className: 'bullbot-panel',
+      style: bullbotPanelStyle(pos, size, puckSize),
+      role: 'dialog',
+      'aria-label': 'BullBot chat',
+    },
+      ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].map(dir =>
+        h('span', {
+          key: dir,
+          className: 'bullbot-grip ' + dir,
+          'aria-hidden': 'true',
+          onPointerDown: onResizeDown(dir),
+          onPointerMove: onResizeMove,
+          onPointerUp: onResizeUp,
+        })),
+      h('div', { className: 'bullbot-head' },
+        h('span', {
+          className: 'bullbot-dot' + (status && status.connected === false ? ' off' : ''),
+          title: status && status.connected === false
+            ? 'Copilot is not reachable' : 'Connected to Copilot',
+        }),
+        h('div', { className: 'min-w-0' },
+          h('div', { className: 'bullbot-title' }, 'BullBot'),
+          h('div', { className: 'bullbot-sub truncate' },
+            status && status.login
+              ? 'Copilot · ' + status.login
+              : status && status.connected === false
+                ? 'Offline - sign in to GitHub in VS Code'
+                : 'Connecting…')),
+        h('button', {
+          type: 'button',
+          className: 'bullbot-close',
+          onClick: () => setOpen(false),
+          title: 'Minimise to the icon',
+          'aria-label': 'Close chat',
+        }, '✕')),
+      h('div', { className: 'bullbot-log', ref: logRef },
+        messages.length === 0
+          ? h('div', { className: 'bullbot-msg bot' },
+              'Hi - I am BullBot. Ask me about a ticker, an indicator, or what ' +
+              'you are looking at in the table.')
+          : messages.map((m, i) => h('div', {
+              key: i,
+              className: 'bullbot-msg ' + (m.role === 'user' ? 'user' : 'bot') +
+                         (m.offline ? ' offline' : ''),
+            }, m.text)),
+        busy ? h('div', { className: 'bullbot-msg bot typing' }, 'Thinking…') : null),
+      h('div', { className: 'bullbot-form' },
+        h('textarea', {
+          ref: inputRef,
+          className: 'bullbot-input',
+          value: draft,
+          rows: 1,
+          placeholder: 'Ask BullBot…',
+          onChange: e => setDraft(e.target.value),
+          onKeyDown,
+          'aria-label': 'Message BullBot',
+        }),
+        h('button', {
+          type: 'button',
+          className: 'bullbot-send',
+          onClick: send,
+          disabled: busy || !draft.trim(),
+          title: 'Send',
+          'aria-label': 'Send message',
+        }, '➤'))) : null);
+}
+
+/* ========================================================== first run */
+// Shown when no market has any data yet. It is a full-screen overlay rather
+// than a banner so the three steps are impossible to miss, and it disappears
+// on its own as soon as a load produces rows.
+function FirstRunGuide() {
+  const steps = [
+    'Click on Config button and click Load Universe',
+    'Now in the Investment, Intraday tabs select the markets you want.',
+    'Click on Incremental Load for the markets you have selected.',
+  ];
+  // An inline panel, not a modal: it sits in the table area so the header
+  // (Config, the dropdowns) stays clickable — the guide tells the user to use
+  // those controls, so covering them would be self-defeating.
+  return h('div', {
+    className: 'mx-5 mt-4 rounded-[14px] border-2 border-accent/60 ' +
+               'bg-accent/[.07] px-8 py-7',
+    role: 'status',
+    'aria-label': 'First run setup',
+  },
+    h('h2', {
+      className: 'text-center text-[22px] font-bold leading-snug text-accent',
+    }, 'As this is the first time you are loading this Project.'),
+    h('ol', {
+      className: 'mx-auto mt-6 flex max-w-[720px] flex-col gap-3 text-[16px] ' +
+                 'leading-relaxed text-ink',
+    },
+      steps.map((text, index) => h('li', {
+        key: index,
+        className: 'flex items-start gap-3',
+      },
+        h('span', {
+          className: 'mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center ' +
+                     'rounded-full bg-accent text-[13px] font-bold text-on-accent',
+        }, String(index + 1) + '.'),
+        h('span', null, text)))));
+}
+
 function App() {
   const [marketSelection, setMarketSelection] = useState(loadMarketSelection);
   const activeTab = marketSelection.activeTab;
@@ -5083,6 +6203,63 @@ function App() {
     }
   };
   useEffect(() => { loadIndicesCatalogue(); }, []);
+  // True when data/indices/ holds at least one list. Until then there is
+  // nothing to select in either dropdown, so the header offers Load Universe
+  // instead of the Investment / Intraday tabs.
+  const hasUniverseLists = (indicesCatalogue || []).length > 0;
+
+  // ---- Load Universe, shared by the header button and the Config menu.
+  // Both need the same progress + celebration + reload behaviour, so the state
+  // lives here rather than inside DataLoad.
+  const [loadUniverseBusy, setLoadUniverseBusy] = useState(false);
+  const [loadUniverseProgress, setLoadUniverseProgress] = useState(0);
+  const [loadUniverseError, setLoadUniverseError] = useState(null);
+  const [indicesStamp, setIndicesStamp] = useState(null);
+  const loadUniverseRequestRef = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const r = await fetch('/api/last-updated');
+        const b = await readJson(r);
+        if (!active) return;
+        const stamps = (b && b.universe_refresh) || {};
+        setIndicesStamp(stamps.load_indices || null);
+      } catch { /* the stamp is cosmetic */ }
+    })();
+    return () => { active = false; };
+  }, []);
+
+  const runLoadUniverse = async () => {
+    if (loadUniverseRequestRef.current) return;
+    loadUniverseRequestRef.current = true;
+    setLoadUniverseBusy(true);
+    setLoadUniverseProgress(0);
+    setLoadUniverseError(null);
+    try {
+      const job = await pollProgressJob(
+        '/api/load-indices/jobs?workers=' + encodeURIComponent(intradayWorkers),
+        value => setLoadUniverseProgress(value));
+      await loadIndicesCatalogue();
+      if (job.ok) {
+        // Celebrate, then reload so the header can re-decide which controls to
+        // show: with lists on disk it swaps Load Universe back to the tabs.
+        celebrate();
+        setTimeout(() => {
+          window.location.replace(
+            window.location.pathname + '?nocache=' + Date.now());
+        }, CELEBRATION_MS + 150);
+      } else {
+        setLoadUniverseError(job.error || job.log || 'Load Universe failed.');
+      }
+    } catch (e) {
+      setLoadUniverseError(String(e.message || e));
+    } finally {
+      loadUniverseRequestRef.current = false;
+      setLoadUniverseBusy(false);
+    }
+  };
   const markets = marketSelection.markets;
   // The Investment tab shows one index at a time; `indexData` is that index's
   // scan table, loaded by the effect keyed on `investmentIndex`.
@@ -5107,6 +6284,14 @@ function App() {
   const intradayRequestRef = useRef(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  // First-run guidance: an inline panel shown while no market has any data. It
+  // needs no dismissal state — it disappears on its own as soon as a load
+  // produces rows, and it never blocks the header controls it tells you to use.
+  const [hasAnyData, setHasAnyData] = useState(false);
+  // Celebration burst: a counter, so each successful load replays the effect
+  // even when two loads finish back to back. 0 means "never fired".
+  const [celebrationRun, setCelebrationRun] = useState(0);
+  const celebrate = () => setCelebrationRun(n => n + 1);
   const [search, setSearch] = useState('');
   const [dark, setDark] = useState(true);
   const [prefs, setPrefs] = useState(loadPrefs);
@@ -5258,8 +6443,17 @@ function App() {
           '/api/markets/' + encodeURIComponent(investmentIndex) + '/scan');
         const body = await readJson(response);
         if (!active) return;
+        // A 404 is the first-run case, not a failure: the index has never been
+        // loaded (or data/indices/ does not exist yet), so the setup guide
+        // explains what to do instead of showing a red error.
+        if (response.status === 404) {
+          setIndexData(null);
+          setError(null);
+          return;
+        }
         if (!response.ok) throw new Error(body.error || ('HTTP ' + response.status));
         setIndexData(body);
+        if (body && Array.isArray(body.rows) && body.rows.length) setHasAnyData(true);
       } catch (e) {
         if (active) {
           setIndexData(null);
@@ -5327,6 +6521,9 @@ function App() {
         throw new Error(cachedBody.error || ('HTTP ' + cachedResponse.status));
       }
       setNifty200Data(cachedBody);
+      if (cachedBody && Array.isArray(cachedBody.rows) && cachedBody.rows.length) {
+        setHasAnyData(true);
+      }
 
       if (!intradayLive) return;
       const response = await fetch(
@@ -5375,6 +6572,23 @@ function App() {
     setSearch('');
     setChartSymbol(null);
   };
+
+  // Tab shortcuts: 1 = Investment, 2 = Intraday.
+  //
+  // Ignored while typing (search box, chat, a model name) and while a modifier
+  // is held, so digits still work normally in inputs.
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const el = e.target;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ||
+                 el.isContentEditable)) return;
+      if (e.key === '1') { e.preventDefault(); switchTab('investment'); }
+      else if (e.key === '2') { e.preventDefault(); switchTab('nifty200'); }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
   // Picking an index in the Investment dropdown switches the table to it.
   const selectInvestmentIndex = (key) => {
     if (!key) return;
@@ -5452,6 +6666,15 @@ function App() {
       onFinished: () => setSplashFinished(true),
     }) : null,
     h(BackendBanner, { online: backend.online, recovered: backend.recovered }),
+    // The floating assistant. It gets a compact snapshot of what the user is
+    // looking at so answers can refer to the actual table.
+    booted ? h(BullBot, {
+      context: {
+        market: activeTab === 'nifty200' ? intradayUniverse : investmentIndex,
+        symbol: chartSymbol || null,
+        rows: data && data.rows ? data.rows.length : null,
+      },
+    }) : null,
     h('div', {
       className: 'flex h-screen flex-col overflow-hidden',
       // Keep the last table row clear of the fixed status bar.
@@ -5480,9 +6703,22 @@ function App() {
         onIndicesLoaded: loadIndicesCatalogue,
         investmentSelected, onInvestmentToggle: toggleInvestmentSelected,
         intradaySelected, onIntradayToggle: toggleIntradaySelected,
+        onCelebrate: celebrate,
+        hasLists: hasUniverseLists,
+        loadUniverse: {
+          onLoad: runLoadUniverse,
+          busy: loadUniverseBusy,
+          progress: loadUniverseProgress,
+          stamp: indicesStamp,
+          error: loadUniverseError,
+        },
       }),
       loading ? h('div', { className: 'mx-5 mt-4 rounded-[10px] border-2 border-accent/40 bg-accent/[.06] p-3 font-mono text-[13px] text-accent' }, 'Loading…') : null,
       error ? h('div', { className: 'mx-5 mt-4 rounded-[10px] border-2 border-[#ef4444]/50 bg-[#ef4444]/[.06] p-3 font-mono text-[13px] text-[#ef4444]' }, error) : null,
+      // First run: nothing has been loaded yet, so the three setup steps are
+      // shown inline above the table. It disappears as soon as any table has
+      // rows, and it never covers the header controls it refers to.
+      (!hasAnyData && booted) ? h(FirstRunGuide) : null,
       data && booted
         ? h(DataTable, {
             columns: data.columns, rows: filteredRows,
@@ -5515,7 +6751,13 @@ function App() {
           // the modal starts from the last chart viewed.
           onSymbolChange: setChartSymbol,
         })
-      : null);
+      : null,
+    // Full-screen burst after a successful load. Rendered last so it sits above
+    // every other overlay (z-[9600]).
+    h(Celebration, {
+      run: celebrationRun,
+      onDone: () => setCelebrationRun(0),
+    }));
 }
 
 ReactDOM.createRoot(document.getElementById('root')).render(h(App));

@@ -30,6 +30,7 @@ Endpoints:
 """
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -71,6 +72,10 @@ from get_data import (  # noqa: E402
 import storage  # noqa: E402
 from indicators import catalogue as indicator_catalogue  # noqa: E402
 from indicators import compute as indicator_compute  # noqa: E402
+
+# The BullBot chat lives in AI/ and answers with GitHub Copilot.
+sys.path.insert(0, str(ROOT / "AI"))
+import deepagent  # noqa: E402
 
 app = FastAPI(title="Trading")
 
@@ -172,6 +177,17 @@ def _intraday_download_lock(universe: str) -> threading.Lock:
             _INTRADAY_DOWNLOAD_LOCKS[universe] = lock
         return lock
 _INTRADAY_INTERVALS = {"1m", "2m", "5m"}
+
+
+def _is_intraday_interval(interval: str | None) -> bool:
+    """True for the minute intervals the intraday cache serves.
+
+    The chart's period pills send "1M" for a monthly candle, which lowercases
+    to "1m" — the same string as the one-minute interval. Only the exact
+    lowercase form is intraday, so the caller's original casing decides:
+    "1M" is monthly, "1m" is one minute.
+    """
+    return interval in _INTRADAY_INTERVALS
 # Bumped whenever a column's derivation changes, so the Live reuse path cannot
 # keep serving rows computed by the previous methodology.
 #   v2: ADX, RVOL, MACD and Stoch RSI moved from intraday bars to daily candles.
@@ -479,6 +495,96 @@ def _daily_candle_status(market: str) -> dict:
         "completed_close": completed_close.astimezone(timezone.utc).isoformat(),
         "remaining_ms": remaining_ms,
     }
+
+
+def _session_clock(market: str, now: datetime) -> dict:
+    """The exchange's trading session for one market, as seen from `now`.
+
+    Returns the open and close instants of the session that is either live
+    right now or next to open, plus a `state` the UI can switch on:
+
+      open    - trading now; `closes_at` is when it shuts
+      pre     - before today's open; `opens_at` is when it starts
+      closed  - after today's close; `opens_at` is the next session's open
+      weekend - the market is shut for the weekend
+
+    The exchange comes from the index's own `market` field, so an Indian index
+    uses 09:15-15:30 IST and a US index uses 09:30-16:00 New York.
+    """
+    source = market_config(market).get("source_market")
+    if source is None:
+        source = "us" if market == "us" else "india"
+    if source == "us":
+        zone = ZoneInfo("America/New_York")
+        open_hour, open_minute = 9, 30
+        close_hour, close_minute = 16, 0
+    else:
+        zone = ZoneInfo("Asia/Kolkata")
+        open_hour, open_minute = 9, 15
+        close_hour, close_minute = 15, 30
+
+    local = now.astimezone(zone)
+    open_today = local.replace(
+        hour=open_hour, minute=open_minute, second=0, microsecond=0)
+    close_today = local.replace(
+        hour=close_hour, minute=close_minute, second=0, microsecond=0)
+
+    def next_weekday_open(start: datetime) -> datetime:
+        candidate = start
+        while candidate.weekday() >= 5:
+            candidate += timedelta(days=1)
+        return candidate
+
+    if local.weekday() >= 5:
+        state = "weekend"
+        opens_at = next_weekday_open(open_today + timedelta(days=1))
+        closes_at = opens_at.replace(hour=close_hour, minute=close_minute)
+    elif local < open_today:
+        state = "pre"
+        opens_at = open_today
+        closes_at = close_today
+    elif local <= close_today:
+        state = "open"
+        opens_at = open_today
+        closes_at = close_today
+    else:
+        state = "closed"
+        opens_at = next_weekday_open(open_today + timedelta(days=1))
+        closes_at = opens_at.replace(hour=close_hour, minute=close_minute)
+
+    # The instant the countdown counts down to: the close while trading, the
+    # next open otherwise.
+    target = closes_at if state == "open" else opens_at
+    return {
+        "market": market,
+        "source_market": source,
+        "state": state,
+        "timezone": str(zone),
+        "opens_at": opens_at.astimezone(timezone.utc).isoformat(),
+        "closes_at": closes_at.astimezone(timezone.utc).isoformat(),
+        "target": target.astimezone(timezone.utc).isoformat(),
+        "remaining_ms": max(0, int((target - now).total_seconds() * 1000)),
+        "server_now": now.isoformat(),
+    }
+
+
+@app.get("/api/session-clock")
+def session_clock(universe: str | None = None):
+    """How long until the selected index's market opens or closes.
+
+    The Intraday header shows this next to the Live toggle. `universe` is the
+    Intraday dropdown's key; it is mapped to the daily market that covers it so
+    the exchange and its hours are correct for NIFTY (IST) or S&P 500 (ET).
+    """
+    key = universe or _DEFAULT_UNIVERSE
+    market = _universe_daily_market(key) or key
+    try:
+        return _session_clock(market, datetime.now(timezone.utc))
+    except Exception as exc:
+        return JSONResponse(
+            {"error": f"session clock failed: {type(exc).__name__}: {exc}"},
+            status_code=500,
+        )
 
 
 @app.get("/api/last-updated")
@@ -797,36 +903,60 @@ def scan(market: str):
     # selected and loaded, whose table lives at data/db/<stem>_Table_Data.sqlite3.
     if _is_market(market):
         p = payload(market)
-        if p is None:
-            return JSONResponse(
-                {"error": "no data", "task": "update-data"}, status_code=404
-            )
-        return p
+        if p is not None:
+            return p
+        # The scan table has not been built yet (the user loaded the universe
+        # but has not run an incremental load). Fall through to the index JSON
+        # so the table still renders with the tickers and company names, just
+        # without prices — the same thing the Intraday tab does.
+        universe = _chart_universe(market)
+        if universe is not None:
+            return _universe_skeleton(market, universe)
+        return JSONResponse(
+            {"error": "no data", "task": "update-data"}, status_code=404
+        )
 
     universe = _chart_universe(market)
     if universe is not None:
-        records = _universe_records(universe)
-        columns = [
-            {"key": "symbol", "label": "Ticker", "kind": "text"},
-            {"key": "name", "label": "Name", "kind": "text"},
-            {"key": "sector", "label": "Sector", "kind": "text"},
-        ]
-        return {
-            "market": market,
-            "label": _universe_config(universe)["label"],
-            "currency": _universe_currency(universe),
-            "columns": columns,
-            "rows": [
-                [
-                    record["symbol"],
-                    record.get("name", ""),
-                    record.get("sector", ""),
-                ]
-                for record in records
-            ],
-            "n": len(records),
-        }
+        return _universe_skeleton(market, universe)
+    # A fresh install has no data/indices/ at all, so every key is unknown.
+    # That is the first-run case, not a bad request: answer "no data" so the UI
+    # shows the setup guide instead of a red error banner.
+    if not _INDICES_DIR.exists() or not any(_INDICES_DIR.glob("*.json")):
+        return JSONResponse(
+            {"error": "no data", "task": "load-indices"}, status_code=404
+        )
     return JSONResponse({"error": f"unknown market '{market}'"}, status_code=404)
+
+
+def _universe_skeleton(market: str, universe: str) -> dict:
+    """A price-less table built from one index's JSON membership.
+
+    Used before the scan database exists, so selecting an index shows its
+    tickers and company names immediately instead of an empty grid.
+    """
+    records = _universe_records(universe)
+    columns = [
+        {"key": "symbol", "label": "Ticker", "kind": "text"},
+        {"key": "name", "label": "Name", "kind": "text"},
+        {"key": "sector", "label": "Sector", "kind": "text"},
+    ]
+    return {
+        "market": market,
+        "label": _universe_config(universe)["label"],
+        "currency": _universe_currency(universe),
+        "columns": columns,
+        "rows": [
+            [
+                record["symbol"],
+                record.get("name", ""),
+                record.get("sector", ""),
+            ]
+            for record in records
+        ],
+        "n": len(records),
+        "skeleton": True,
+    }
 
 
 def _universe_config(universe: str | None = None) -> dict:
@@ -878,7 +1008,10 @@ def _universe_records(universe: str | None = None) -> list[dict]:
         raise FileNotFoundError(
             f"{detail.name} was not found; refresh the {cfg['label']} list first"
         )
-    payload = json.loads(detail.read_text(encoding="utf-8"))
+    # `utf-8-sig` tolerates a byte-order mark, which Windows editors and
+    # PowerShell's `Set-Content -Encoding UTF8` both add. Plain `utf-8` would
+    # reject the file with "Unexpected UTF-8 BOM".
+    payload = json.loads(detail.read_text(encoding="utf-8-sig"))
     if isinstance(payload, dict):
         records = payload.get("records")
     else:
@@ -2088,20 +2221,51 @@ def _intraday_bar_count(symbols: list[str],
     return int(row[0]) if row else 0
 
 
-def _nse_market_open(now: datetime | None = None) -> bool:
-    """Whether the NSE cash session is currently trading (IST, Mon-Fri).
+# US regular session, in ET. Only used for the S&P 500 intraday universe; the
+# Indian lists use the NSE window above.
+_US_OPEN = (9, 30)
+_US_CLOSE = (16, 0)
+_US_ZONE = ZoneInfo("America/New_York")
+
+
+def _session_window(universe: str | None) -> tuple[ZoneInfo, tuple[int, int],
+                                                   tuple[int, int]]:
+    """The exchange zone and open/close times for one intraday universe.
+
+    The intraday lists are not all Indian: S&P 500 trades in New York. Reading
+    the window from the universe's own indices JSON (`market` / `source_market`)
+    is what makes the "market is open" state correct for both.
+    """
+    try:
+        source = market_config(universe or _DEFAULT_UNIVERSE).get("source_market")
+    except (KeyError, ValueError):
+        source = None
+    if source == "us":
+        return _US_ZONE, _US_OPEN, _US_CLOSE
+    return _INDIA_ZONE, _NSE_OPEN, _NSE_CLOSE
+
+
+def _market_open(universe: str | None = None,
+                 now: datetime | None = None) -> bool:
+    """Whether this universe's exchange session is currently trading.
 
     Live polls every minute; outside these hours Yahoo has nothing new to give,
     so the whole download can be skipped and the cached table returned as-is.
     """
-    india_now = (now or datetime.now(timezone.utc)).astimezone(_INDIA_ZONE)
-    if india_now.weekday() >= 5:
+    zone, open_hm, close_hm = _session_window(universe)
+    local_now = (now or datetime.now(timezone.utc)).astimezone(zone)
+    if local_now.weekday() >= 5:
         return False
-    open_at = india_now.replace(
-        hour=_NSE_OPEN[0], minute=_NSE_OPEN[1], second=0, microsecond=0)
-    close_at = india_now.replace(
-        hour=_NSE_CLOSE[0], minute=_NSE_CLOSE[1], second=0, microsecond=0)
-    return open_at <= india_now <= close_at
+    open_at = local_now.replace(
+        hour=open_hm[0], minute=open_hm[1], second=0, microsecond=0)
+    close_at = local_now.replace(
+        hour=close_hm[0], minute=close_hm[1], second=0, microsecond=0)
+    return open_at <= local_now <= close_at
+
+
+def _nse_market_open(now: datetime | None = None) -> bool:
+    """Whether the NSE cash session is trading (kept for existing callers)."""
+    return _market_open(None, now)
 
 
 def _yahoo_intraday_bars(downloaded: pd.DataFrame | None,
@@ -3005,7 +3169,7 @@ def _run_intraday_sync(interval: str, workers: int | None,
             {"error": f"workers must be between 1 and {_intraday_max_workers()}"},
             status_code=400,
         )
-    if not force and not _nse_market_open():
+    if not force and not _market_open(key):
         # Live tick with the market shut: serve the cache, touch nothing.
         result = _build_cached_intraday_response(interval, key)
         result["market_closed"] = True
@@ -3067,7 +3231,7 @@ def indices_catalogue():
                 continue
             entry = {"key": path.stem, "label": path.stem}
             try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
+                payload = json.loads(path.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
                 payload = None
             if isinstance(payload, dict):
@@ -3131,7 +3295,7 @@ def _universe_status(universe: str) -> dict:
     list_ready = False
     if cfg["detail"].exists():
         try:
-            payload = json.loads(cfg["detail"].read_text(encoding="utf-8"))
+            payload = json.loads(cfg["detail"].read_text(encoding="utf-8-sig"))
             records = payload.get("records") if isinstance(payload, dict) else payload
             list_ready = isinstance(records, list) and bool(records)
         except (OSError, ValueError):
@@ -3333,12 +3497,15 @@ def _chart_universe(market: str) -> str | None:
 def prices(market: str, symbol: str, interval: str = "1D"):
     """OHLCV and indicators for a ticker's chart interval."""
     # The Investment dropdown sends the indices key, so map it back to the
-    # daily market whose bar database holds the candles.
+    # daily market whose bar database holds the candles. The original key is
+    # kept because the intraday cache is addressed by the indices key, not by
+    # the daily market it maps to.
+    index_key = market
     market = _DAILY_MARKET_BY_INDEX.get(market, market)
     # Every index in data/indices/ is both a daily market and an intraday
     # universe, so the requested interval decides which one serves the chart:
     # 1m/2m/5m come from the intraday cache, anything else from the daily bars.
-    wants_intraday = str(interval).strip().lower() in _INTRADAY_INTERVALS
+    wants_intraday = _is_intraday_interval(interval)
     if _is_market(market) and not wants_intraday:
         cfg = market_config(market)
         df = storage.read_bars(cfg["bars"], symbol)
@@ -3347,10 +3514,9 @@ def prices(market: str, symbol: str, interval: str = "1D"):
                 {"error": f"no price data for {symbol}"}, status_code=404)
         return _chart_payload(market, symbol, cfg["currency"], interval, df)
 
-    universe = _chart_universe(market)
+    universe = _chart_universe(index_key) or _chart_universe(market)
     if universe is not None:
-        interval = str(interval).strip().lower()
-        if interval not in _INTRADAY_INTERVALS:
+        if not wants_intraday:
             return JSONResponse(
                 {"error": "Intraday chart interval must be 1m, 2m, or 5m"},
                 status_code=400,
@@ -3381,16 +3547,17 @@ def prices(market: str, symbol: str, interval: str = "1D"):
 
 def _load_bars(market: str, symbol: str, interval: str) -> pd.DataFrame | None:
     """The same OHLC frame the chart shows, so overlays line up with candles."""
+    index_key = market
     market = _DAILY_MARKET_BY_INDEX.get(market, market)
     # Same split as /api/prices: the interval decides daily vs intraday, so an
     # index that is both still gets the right frame for its overlay.
-    wants_intraday = str(interval).strip().lower() in _INTRADAY_INTERVALS
+    wants_intraday = _is_intraday_interval(interval)
     if _is_market(market) and not wants_intraday:
         df = storage.read_bars(market_config(market)["bars"], symbol)
         if df is None or df.empty:
             return None
     else:
-        universe = _chart_universe(market)
+        universe = _chart_universe(index_key) or _chart_universe(market)
         if universe is None:
             return None
         if not wants_intraday:
@@ -3466,6 +3633,47 @@ def apply_strategy(indicator_id: str, market: str, symbol: str,
     }
 
 
+# ---- BullBot chat ---------------------------------------------------------
+# The floating chat in Trading.html talks to AI/deepagent.py, which answers
+# with GitHub Copilot using the VS Code login the user already has.
+@app.get("/api/chat/status")
+def chat_status() -> dict:
+    """Whether the chat can reach Copilot, and as whom."""
+    try:
+        return {"ok": True, **deepagent.status()}
+    except Exception as exc:  # noqa: BLE001 - never break the UI over this
+        return {"ok": False, "connected": False, "error": str(exc)}
+
+
+@app.post("/api/chat")
+async def chat(request: Request) -> dict:
+    """Answer one chat question.
+
+    Body: {"message": str, "history": [{"role", "content"}], "context": {...}}
+    """
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - an empty body is a client bug, not a crash
+        body = {}
+    message = str(body.get("message") or "").strip()
+    if not message:
+        return JSONResponse(
+            {"ok": False, "error": "Ask me something first."}, status_code=400)
+    history = body.get("history")
+    context = body.get("context")
+    try:
+        # The Copilot call is blocking, so it runs in a worker thread and the
+        # event loop stays free for the table's own polling.
+        result = await asyncio.to_thread(
+            deepagent.ask, message,
+            history if isinstance(history, list) else None,
+            context if isinstance(context, dict) else None,
+        )
+    except Exception as exc:  # noqa: BLE001 - report, never 500 the chat
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    return result
+
+
 # catch-all so unknown /api/... paths get a JSON 404 (not the frontend index.html)
 @app.get("/api/{path:path}")
 def api_not_found(path: str):
@@ -3485,6 +3693,15 @@ def index() -> HTMLResponse:
 def logo() -> FileResponse:
     """App logo + splash animation source (lives with the other static assets)."""
     return FileResponse(ROOT / "cdn" / "logo.png")
+
+
+@app.get("/AI/{name:path}")
+def ai_asset(name: str) -> FileResponse:
+    """Serve the AI folder's images (the BullBot chat icon)."""
+    f = (ROOT / "AI" / name).resolve()
+    if not f.is_relative_to((ROOT / "AI").resolve()) or not f.is_file():
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return FileResponse(f)
 
 
 @app.get("/cdn/{name:path}")

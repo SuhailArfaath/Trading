@@ -45,6 +45,30 @@ fractions Yahoo returns for margins and yields render as percentages.
 
 ## Setup
 
+### macOS — one-shot script
+
+`setup_macos.sh` installs the toolchain, clones the repo, adapts the pixi
+workspace to macOS, and installs the Python environment:
+
+```bash
+bash setup_macos.sh                    # clones into ~/Trading
+bash setup_macos.sh ~/Projects/Trading # or a path you choose
+bash setup_macos.sh --skip-vscode      # no GUI app install
+```
+
+It installs, in order: Xcode command line tools (checked, not forced),
+Homebrew, git, pixi, and VS Code with the Python + Pylance extensions. It is
+safe to re-run — every step checks before it acts.
+
+Two things it does that a plain `git clone` does not:
+
+- adds `osx-64` / `osx-arm64` to `platforms` in `pixi.toml` (the committed
+  workspace declares `win-64` only), saving the original as `pixi.toml.bak`
+- moves the Windows-only `pixi.lock` aside as `pixi.lock.win64.bak`, because
+  pixi cannot reuse a win-64 solve on macOS and will re-solve natively
+
+### Any platform — manual
+
 ```bash
 pixi install                              # one time
 pixi run load_indices                     # rebuild data/indices/
@@ -55,6 +79,9 @@ pixi run update-data --force              # full reload from 2000, overwrite all
 pixi run update-data --usa --force        # full reload, USA only
 pixi run ui                               # open http://localhost:8500
 ```
+
+`pixi run ui` works on Windows, macOS and Linux: `src/run_ui.py` frees port
+8500 with `netstat`/`taskkill` on Windows and `lsof`/`SIGTERM` elsewhere.
 
 ### Index membership
 
