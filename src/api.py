@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import os
 import queue
 import re
@@ -78,6 +79,27 @@ sys.path.insert(0, str(ROOT / "AI"))
 import deepagent  # noqa: E402
 
 app = FastAPI(title="Trading")
+log = logging.getLogger("trading.api")
+
+# Symbols already reported as lacking daily history. A single scan touches every
+# symbol, so without this the failure report would be rewritten hundreds of
+# times per refresh and bury the first, useful entry.
+_SHORT_HISTORY_REPORTED: set[str] = set()
+
+# ADX(14) needs 14 sessions, RVOL(20) needs 21 and Stoch RSI needs ~36 before
+# every cell resolves. Below this the computed frame is treated as incomplete
+# and the scan table fills the gaps it cannot cover.
+_DAILY_INDICATOR_MIN_BARS = 20
+# How much daily history the indicator code reads. The longest window is
+# Stoch RSI's ~36 sessions, so 300 leaves a wide margin while cutting the read
+# from the ticker's full history (1,700+ rows) to a few hundred — measured at
+# 2.4ms per ticker instead of 13.0ms.
+_DAILY_READ_LIMIT = 300
+
+# Per-process cache of the daily scan table's indicator columns, keyed by file
+# path and mtime so an `update-data` run is picked up without a restart.
+_SCAN_INDICATOR_CACHE: tuple[Path, int, dict[str, dict]] | None = None
+_SCAN_INDICATOR_LOCK = threading.Lock()
 
 _UPDATE_JOB_LOCK = threading.Lock()
 _UPDATE_JOBS: dict[str, dict] = {}
@@ -177,6 +199,11 @@ def _intraday_download_lock(universe: str) -> threading.Lock:
             _INTRADAY_DOWNLOAD_LOCKS[universe] = lock
         return lock
 _INTRADAY_INTERVALS = {"1m", "2m", "5m"}
+# The combined view: daily candles for the long history, then the cached
+# minute bars for the most recent sessions, stitched into one continuous
+# series. It is a distinct interval so the daily and intraday paths stay
+# untouched.
+_COMBINED_INTERVAL = "1D+1m"
 
 
 def _is_intraday_interval(interval: str | None) -> bool:
@@ -197,7 +224,13 @@ def _is_intraday_interval(interval: str | None) -> bool:
 #       intraday cache instead of the gappy, partially-formed daily bars.
 #   v6: RVOL uses the official traded volume, not the 1-minute sum that misses
 #       the closing auction.
-_INDICATOR_VERSION = 6
+#   v7: Daily indicators fall back to the scan table when the chart database
+#       has too few sessions, so ADX/RVOL/S-RSI stop coming back blank.
+#   v8: VWAP, Distance and Signal reset on the universe's own exchange session,
+#       so the S&P 500 no longer blanks its Signal column.
+#   v9: The % column's session split follows the exchange too, so a US day is no
+#       longer cut across two Indian dates.
+_INDICATOR_VERSION = 9
 _INTRADAY_HISTORY_DAYS = 5
 _INDIA_ZONE = ZoneInfo("Asia/Kolkata")
 _INTRADAY_MAX_WORKERS = os.cpu_count() or 1
@@ -228,6 +261,11 @@ _INTRADAY_COLUMNS = [
     {"key": "macd", "label": "MACD", "kind": "num", "dec": 4},
     {"key": "stoch_rsi", "label": "S-RSI", "kind": "num", "dec": 2},
     {"key": "signal", "label": "Signal", "kind": "signal"},
+    # How many confirmed crossovers this ticker has produced, from the
+    # signal_log. The counts are cumulative for the logged history, so they
+    # show how active a name has been rather than just its current state.
+    {"key": "buy_count", "label": "Buy #", "kind": "int"},
+    {"key": "sell_count", "label": "Sell #", "kind": "int"},
 ]
 
 
@@ -1031,13 +1069,17 @@ def _universe_records(universe: str | None = None) -> list[dict]:
     return normalized_records
 
 
-def _session_ids(index: pd.DatetimeIndex) -> np.ndarray:
-    """Per-bar NSE session number, 0-based and increasing with time.
+def _session_ids(index: pd.DatetimeIndex,
+                 zone: ZoneInfo = _INDIA_ZONE) -> np.ndarray:
+    """Per-bar trading-session number, 0-based and increasing with time.
 
-    Bars are grouped by their IST calendar date, which is what the Pine script's
-    session break line marks and what ``ta.vwap`` rebases on.
+    Bars are grouped by their calendar date **in the exchange's own timezone**,
+    which is what the Pine script's session break line marks and what
+    ``ta.vwap`` rebases on. Grouping a US session by IST date would put the
+    whole 09:30-16:00 ET window on the following Indian day and split it in two,
+    so the zone has to come from the universe rather than a constant.
     """
-    local = index.tz_convert(_INDIA_ZONE) if index.tz is not None else index
+    local = index.tz_convert(zone) if index.tz is not None else index
     days = local.normalize().asi8
     new_session = np.empty(days.shape, dtype=bool)
     new_session[0] = True
@@ -1046,15 +1088,16 @@ def _session_ids(index: pd.DatetimeIndex) -> np.ndarray:
 
 
 def _session_vwap(close: np.ndarray, volume: np.ndarray,
-                  index: pd.DatetimeIndex) -> np.ndarray:
+                  index: pd.DatetimeIndex,
+                  zone: ZoneInfo = _INDIA_ZONE) -> np.ndarray:
     """Session-anchored VWAP (``ta.vwap`` semantics) as a plain float array.
 
-    ``ta.vwap`` restarts every NSE trading day, so the running traded value and
+    ``ta.vwap`` restarts every trading day, so the running traded value and
     volume are rebased at each session's first bar. Doing that with cumulative
     sums and a per-bar session id avoids the ``groupby`` that dominated the
     signal cost.
     """
-    segment = _session_ids(index)
+    segment = _session_ids(index, zone)
     traded = np.cumsum(close * volume)
     traded_volume = np.cumsum(volume)
     starts = np.flatnonzero(np.concatenate(([True], segment[1:] != segment[:-1])))
@@ -1070,19 +1113,26 @@ def _session_vwap(close: np.ndarray, volume: np.ndarray,
 
 def _opening_range(high: np.ndarray, low: np.ndarray,
                    index: pd.DatetimeIndex,
-                   minutes: int = _ORB_MINUTES) -> tuple[np.ndarray, np.ndarray]:
+                   minutes: int = _ORB_MINUTES,
+                   zone: ZoneInfo = _INDIA_ZONE,
+                   open_hm: tuple[int, int] = _NSE_OPEN
+                   ) -> tuple[np.ndarray, np.ndarray]:
     """Per-session opening-range high/low, matching the Pine script's ORB.
 
     ``orbHigh``/``orbLow`` are the extremes of the first ``minutes`` of the
-    09:15 IST session, reset at each new day. Pine builds them bar by bar, so
+    exchange's session, reset at each new day. Pine builds them bar by bar, so
     bars still inside the window see the running extreme and every later bar
     sees the finished range. A session with no opening-window bars at all
     yields NaN.
+
+    The window is read from the universe's own exchange, not hard-coded: an
+    S&P 500 session opens at 09:30 ET, so measuring it against 09:15 IST found
+    no bars at all and every US signal came out empty.
     """
-    session = _session_ids(index)
-    local = index.tz_convert(_INDIA_ZONE) if index.tz is not None else index
+    session = _session_ids(index, zone)
+    local = index.tz_convert(zone) if index.tz is not None else index
     minute_of_day = local.hour.to_numpy() * 60 + local.minute.to_numpy()
-    open_minute = _NSE_OPEN[0] * 60 + _NSE_OPEN[1]
+    open_minute = open_hm[0] * 60 + open_hm[1]
     in_range = (minute_of_day >= open_minute) & (minute_of_day < open_minute + minutes)
 
     n_sessions = int(session[-1]) + 1
@@ -1122,12 +1172,14 @@ def _macd_histogram(close: pd.Series) -> np.ndarray:
     return (macd_line - signal_line).to_numpy(dtype=float)
 
 
-def _ema_vwap_distance(bars: pd.DataFrame) -> float:
+def _ema_vwap_distance(bars: pd.DataFrame,
+                       universe: str | None = None) -> float:
     """EMA(5) minus the session-anchored VWAP on the latest bar.
 
     This is the Pine script's ``DISTANCE`` plot: ``ta.ema(close, 5) - ta.vwap``.
-    It is an intraday quantity — the VWAP rebases every NSE session — so it is
-    computed from the intraday bars, not the daily candles.
+    It is an intraday quantity — the VWAP rebases every session — so it is
+    computed from the intraday bars, not the daily candles, and the session
+    boundary follows the universe's exchange.
     """
     if bars.empty:
         return np.nan
@@ -1135,11 +1187,13 @@ def _ema_vwap_distance(bars: pd.DataFrame) -> float:
     close = close_series.to_numpy(dtype=float)
     volume = bars["Volume"].fillna(0).to_numpy(dtype=float)
     ema5 = close_series.ewm(span=5, adjust=False).mean().to_numpy()
-    vwap = _session_vwap(close, volume, bars.index)
+    vwap = _session_vwap(close, volume, bars.index,
+                         _session_window(universe)[0])
     return float(ema5[-1] - vwap[-1])
 
 
-def _signal_state(bars: pd.DataFrame) -> str | None:
+def _signal_state(bars: pd.DataFrame,
+                  universe: str | None = None) -> str | None:
     """Latest Pine "Shama ORB, VWAP, EMA5 + MACD" signal state.
 
     The EMA(5)/VWAP crossover sets the direction, and the two indicators the
@@ -1150,17 +1204,21 @@ def _signal_state(bars: pd.DataFrame) -> str | None:
       not picked a side, so there is no signal.
     * **MACD histogram** — a buy needs ``hist > 0``, a sell needs ``hist < 0``.
 
+    Session boundaries and the opening window come from `universe`'s exchange,
+    so the same logic works for the NSE and the S&P 500 sessions.
+
     Returns "buy", "sell", or None when the crossover state and both
     confirmations do not agree.
     """
     if len(bars) < 2:
         return None
 
+    zone, open_hm, _close_hm = _session_window(universe)
     close_series = bars["Close"]
     close = close_series.to_numpy(dtype=float)
     volume = bars["Volume"].fillna(0).to_numpy(dtype=float)
     ema5 = close_series.ewm(span=5, adjust=False).mean().to_numpy()
-    vwap = _session_vwap(close, volume, bars.index)
+    vwap = _session_vwap(close, volume, bars.index, zone)
 
     above = ema5 > vwap
     below = ema5 < vwap
@@ -1173,37 +1231,233 @@ def _signal_state(bars: pd.DataFrame) -> str | None:
 
     buy_at = np.flatnonzero(above & ~previous_above)
     sell_at = np.flatnonzero(below & ~previous_below)
-    last_buy = int(buy_at[-1]) if buy_at.size else -1
-    last_sell = int(sell_at[-1]) if sell_at.size else -1
-
-    # A bar can only cross one way, but if both ever land on the same bar the
-    # original loop checked buy first, so buy keeps that tie.
-    if last_buy >= 0 and last_buy >= last_sell:
-        direction = "buy"
-    elif last_sell >= 0:
-        direction = "sell"
-    else:
+    if not buy_at.size and not sell_at.size:
         return None
 
     orb_high, orb_low = _opening_range(
         bars["High"].to_numpy(dtype=float),
         bars["Low"].to_numpy(dtype=float),
         bars.index,
+        zone=zone,
+        open_hm=open_hm,
     )
     hist = _macd_histogram(close_series)
-    last_close = close[-1]
-    last_hist = hist[-1]
 
-    if direction == "buy":
-        confirmed = last_close > orb_high[-1] and last_hist > 0
-    else:
-        confirmed = last_close < orb_low[-1] and last_hist < 0
-    return direction if confirmed else None
+    # The state is the most recent crossover that actually passed its own
+    # confirmation, not the most recent raw crossover. Confirming the last raw
+    # crossover against the *latest* bar instead would let the column read
+    # "buy" while no buy ever fired — which is exactly what made the Signal
+    # column disagree with the buy/sell counters and the chart's arrows.
+    for i in sorted(set(buy_at.tolist()) | set(sell_at.tolist()), reverse=True):
+        if i < 1:
+            continue
+        # A bar can only cross one way; buy wins a tie, matching the loop order
+        # the Pine script used.
+        if i in buy_at:
+            direction = "buy"
+            confirmed = close[i] > orb_high[i] and hist[i] > 0
+        elif i in sell_at:
+            direction = "sell"
+            confirmed = close[i] < orb_low[i] and hist[i] < 0
+        else:
+            continue
+        if confirmed:
+            return direction
+    return None
+
+
+def _signal_crossovers(bars: pd.DataFrame,
+                       universe: str | None = None) -> list[tuple[int, str, float]]:
+    """Every confirmed buy/sell crossover in `bars`, oldest first.
+
+    `_signal_state` answers "what is the state on the last bar". This answers
+    "when did each signal fire", which is what the chart's arrows and the
+    signal log need. The rules are identical — EMA(5)/VWAP crossover, confirmed
+    by the opening-range break and the MACD histogram — but they are evaluated
+    on every bar instead of only the last one.
+
+    Returns ``[(timestamp_seconds, "buy"|"sell", close), ...]``.
+    """
+    if len(bars) < 2:
+        return []
+
+    zone, open_hm, _close_hm = _session_window(universe)
+    close_series = bars["Close"]
+    close = close_series.to_numpy(dtype=float)
+    volume = bars["Volume"].fillna(0).to_numpy(dtype=float)
+    ema5 = close_series.ewm(span=5, adjust=False).mean().to_numpy()
+    vwap = _session_vwap(close, volume, bars.index, zone)
+
+    above = ema5 > vwap
+    below = ema5 < vwap
+    previous_above = np.empty_like(above)
+    previous_above[0] = False
+    previous_above[1:] = above[:-1]
+    previous_below = np.empty_like(below)
+    previous_below[0] = False
+    previous_below[1:] = below[:-1]
+
+    buy_at = np.flatnonzero(above & ~previous_above)
+    sell_at = np.flatnonzero(below & ~previous_below)
+    if not buy_at.size and not sell_at.size:
+        return []
+
+    orb_high, orb_low = _opening_range(
+        bars["High"].to_numpy(dtype=float),
+        bars["Low"].to_numpy(dtype=float),
+        bars.index,
+        zone=zone,
+        open_hm=open_hm,
+    )
+    hist = _macd_histogram(close_series)
+
+    # The index is UTC; the log stores epoch seconds so it lines up with the
+    # chart's own time keys. `asi8`'s unit depends on the pandas build
+    # (microseconds here, nanoseconds elsewhere), so convert through the
+    # timestamps rather than dividing a raw integer.
+    stamps = pd.DatetimeIndex(bars.index)
+    if stamps.tz is None:
+        stamps = stamps.tz_localize("UTC")
+    epochs = [int(t.timestamp()) for t in stamps.tz_convert("UTC")]
+
+    out: list[tuple[int, str, float]] = []
+    for i in sorted(set(buy_at.tolist()) | set(sell_at.tolist())):
+        if i < 1:
+            continue
+        # A bar can only cross one way; buy wins a tie, matching _signal_state.
+        if i in buy_at:
+            direction = "buy"
+        elif i in sell_at:
+            direction = "sell"
+        else:
+            continue
+        if direction == "buy":
+            confirmed = close[i] > orb_high[i] and hist[i] > 0
+        else:
+            confirmed = close[i] < orb_low[i] and hist[i] < 0
+        if not confirmed:
+            continue
+        value = float(close[i])
+        if not np.isfinite(value):
+            continue
+        out.append((int(epochs[i]), direction, value))
+    return out
+
+
+def _record_signals(symbol: str, bars: pd.DataFrame,
+                    universe: str | None = None) -> int:
+    """Append any new crossovers for one ticker to the signal log.
+
+    `INSERT OR IGNORE` on the (symbol, timestamp, signal) primary key makes this
+    idempotent: re-running a refresh over the same bars adds nothing, so the log
+    only ever grows by genuinely new signals.
+    """
+    crossovers = _signal_crossovers(bars, universe)
+    if not crossovers:
+        return 0
+    created = datetime.now(timezone.utc).isoformat()
+    rows = [(symbol.upper(), ts, sig, price, created)
+            for ts, sig, price in crossovers]
+    connection = _open_intraday_cache(universe)
+    try:
+        before = connection.total_changes
+        connection.executemany(
+            """
+            INSERT OR IGNORE INTO signal_log
+            (symbol, timestamp, signal, price, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        connection.commit()
+        return connection.total_changes - before
+    finally:
+        connection.close()
+
+
+def _read_signals(symbol: str, universe: str | None = None,
+                  since: int | None = None) -> list[dict]:
+    """One ticker's logged signals, oldest first, for the chart's arrows."""
+    cache_db = _universe_config(universe)["cache"]
+    if not cache_db.exists():
+        return []
+    connection = sqlite3.connect(cache_db, timeout=30)
+    try:
+        if since is None:
+            rows = connection.execute(
+                """
+                SELECT timestamp, signal, price FROM signal_log
+                WHERE symbol = ? ORDER BY timestamp
+                """,
+                (symbol.upper(),),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                """
+                SELECT timestamp, signal, price FROM signal_log
+                WHERE symbol = ? AND timestamp >= ? ORDER BY timestamp
+                """,
+                (symbol.upper(), int(since)),
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        connection.close()
+    return [{"time": int(ts), "signal": sig, "price": price}
+            for ts, sig, price in rows]
+
+
+def _signal_counts(universe: str | None = None,
+                   interval: str = "1m") -> dict[str, dict[str, int]]:
+    """Buy and sell totals per ticker, computed from the cached bars.
+
+    The counts used to come from a `GROUP BY` over `signal_log`, but that table
+    only grows while a refresh runs: a ticker whose bars were cached before the
+    log existed showed 0 even though its chart drew arrows. Worse, the log and
+    the table's Signal column disagreed — `_signal_state` confirmed the last raw
+    crossover against the *latest* bar, while the log confirmed each crossover on
+    its *own* bar, so a ticker could read "buy" with no buy in the log.
+
+    Counting the crossovers in the same bars the table is built from makes the
+    two agree by construction. `interval` matters: the Signal column is computed
+    on the resampled bars, so the counts must be too, or a 5m row would show a
+    signal from 5m bars next to a count from 1m bars.
+
+    It costs ~3.5 ms per ticker (~0.7 s for 200), which is small next to the
+    indicator pass that runs alongside it.
+    """
+    cache_db = _universe_config(universe)["cache"]
+    if not cache_db.exists():
+        return {}
+    counts: dict[str, dict[str, int]] = {}
+    try:
+        records = _universe_records(universe)
+    except (OSError, ValueError):
+        return {}
+    for record in records:
+        symbol = record["symbol"].upper()
+        try:
+            bars = _read_intraday_cache(record["symbol"], universe)
+            if bars is None or bars.empty:
+                continue
+            shown = _resample_intraday_bars(bars, interval)
+            if shown.empty:
+                continue
+            crossovers = _signal_crossovers(shown, universe)
+        except (sqlite3.Error, OSError, ValueError, KeyError):
+            continue
+        bucket = {"buy": 0, "sell": 0}
+        for _ts, sig, _price in crossovers:
+            if sig in bucket:
+                bucket[sig] += 1
+        counts[symbol] = bucket
+    return counts
 
 
 def _day_change_pct(bars: pd.DataFrame,
                     previous_close: float | None = None,
-                    latest_close: float | None = None) -> float:
+                    latest_close: float | None = None,
+                    universe: str | None = None) -> float:
     """Percent change from the previous session's close to the latest close.
 
     This is the convention every quote page uses: ``(last - prev) / prev``,
@@ -1219,10 +1473,15 @@ def _day_change_pct(bars: pd.DataFrame,
     `previous_close` and `latest_close` are the official closes of the prior
     and current sessions. When either is missing the cached bars are used
     instead, which keeps a fresh cache showing something rather than a blank.
+
+    The session split uses the universe's own exchange date. Grouping an S&P
+    500 session by IST date puts one New York day across two Indian dates, so
+    the "latest session" held only part of the day.
     """
     if bars.empty:
         return np.nan
-    session = bars.index.tz_convert(_INDIA_ZONE).date
+    zone = _session_window(universe)[0]
+    session = bars.index.tz_convert(zone).date
     latest_session = session[-1]
     session_bars = bars[session == latest_session]
     if session_bars.empty:
@@ -1315,18 +1574,120 @@ def _cached_daily_closes(session: date,
     return {str(symbol).upper(): float(close) for symbol, close in rows}
 
 
+def _cached_daily_closes_fresh(session: date,
+                               universe: str | None = None,
+                               max_age: float = 60.0) -> dict[str, float]:
+    """Cached closes for one session, but only if they were written recently.
+
+    A live session's close moves all day, so a value cached at 09:20 would
+    freeze the Price column until the next `update-data`. Rather than throwing
+    the cache away entirely — which forces a Yahoo round-trip on every refresh —
+    the row is reused while it is younger than `max_age` seconds. That keeps
+    back-to-back refreshes free while still tracking the live price.
+    """
+    cfg = _universe_config(universe)
+    if not cfg["cache"].exists():
+        return {}
+    connection = sqlite3.connect(cfg["cache"], timeout=30)
+    try:
+        rows = connection.execute(
+            "SELECT symbol, close, updated_at FROM daily_closes "
+            "WHERE session = ?",
+            (session.isoformat(),),
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        connection.close()
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=max_age)
+    fresh: dict[str, float] = {}
+    for symbol, close, updated_at in rows:
+        if updated_at:
+            try:
+                written = datetime.fromisoformat(str(updated_at))
+            except ValueError:
+                written = None
+            if written is not None:
+                if written.tzinfo is None:
+                    written = written.replace(tzinfo=timezone.utc)
+                if written < cutoff:
+                    continue
+        fresh[str(symbol).upper()] = float(close)
+    return fresh
+
+
 def _store_daily_closes(session: date, closes: dict[str, float],
                         universe: str | None = None) -> None:
     """Persist official closes so they are fetched once per session, not per tick."""
     if not closes:
         return
+    written = datetime.now(timezone.utc).isoformat()
     connection = _open_intraday_cache(universe)
     try:
         connection.executemany(
-            "INSERT OR REPLACE INTO daily_closes (symbol, session, close) "
-            "VALUES (?, ?, ?)",
-            [(symbol, session.isoformat(), close)
+            "INSERT OR REPLACE INTO daily_closes "
+            "(symbol, session, close, updated_at) VALUES (?, ?, ?, ?)",
+            [(symbol, session.isoformat(), close, written)
              for symbol, close in closes.items()],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _cached_daily_volumes_fresh(session: date,
+                                universe: str | None = None,
+                                max_age: float = 60.0) -> dict[str, float]:
+    """Stored official volumes for one session, if written within `max_age`.
+
+    Volume only grows during a session, so a value a minute old is close enough
+    for RVOL while still tracking the market — and it removes the last Yahoo
+    round-trip from a back-to-back refresh.
+    """
+    cfg = _universe_config(universe)
+    if not cfg["cache"].exists():
+        return {}
+    connection = sqlite3.connect(cfg["cache"], timeout=30)
+    try:
+        rows = connection.execute(
+            "SELECT symbol, volume, updated_at FROM daily_volumes "
+            "WHERE session = ?",
+            (session.isoformat(),),
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        connection.close()
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=max_age)
+    fresh: dict[str, float] = {}
+    for symbol, volume, updated_at in rows:
+        if updated_at:
+            try:
+                written = datetime.fromisoformat(str(updated_at))
+            except ValueError:
+                written = None
+            if written is not None:
+                if written.tzinfo is None:
+                    written = written.replace(tzinfo=timezone.utc)
+                if written < cutoff:
+                    continue
+        fresh[str(symbol).upper()] = float(volume)
+    return fresh
+
+
+def _store_daily_volumes(session: date, volumes: dict[str, float],
+                         universe: str | None = None) -> None:
+    """Persist official volumes so RVOL does not re-download them every tick."""
+    if not volumes:
+        return
+    written = datetime.now(timezone.utc).isoformat()
+    connection = _open_intraday_cache(universe)
+    try:
+        connection.executemany(
+            "INSERT OR REPLACE INTO daily_volumes "
+            "(symbol, session, volume, updated_at) VALUES (?, ?, ?, ?)",
+            [(symbol, session.isoformat(), volume, written)
+             for symbol, volume in volumes.items()],
         )
         connection.commit()
     finally:
@@ -1342,8 +1703,73 @@ def _fetch_daily_closes(symbols: list[str], session: date,
     per ticker. It only runs when the daily price files are missing the session,
     and the result is cached, so in steady state it never runs at all.
     """
+    return _fetch_daily_batch(symbols, session, workers, universe)[0]
+
+
+def _fetch_daily_volumes(symbols: list[str], session: date,
+                         workers: int = 8,
+                         universe: str | None = None) -> dict[str, float]:
+    """Yahoo's official volume for one session, for the symbols that need it."""
+    return _fetch_daily_batch(symbols, session, workers, universe)[1]
+
+
+# One Yahoo daily request returns Close *and* Volume, so asking for them
+# separately doubled the network cost of every refresh. The result is memoised
+# for a short window: the close and volume lookups happen back to back inside
+# one refresh, and a 60s TTL also keeps a live session's Price column fresh
+# without re-downloading on every tick.
+_DAILY_BATCH_TTL = 60.0
+# An empty answer means Yahoo has no row for that session yet — the exchange has
+# not opened, or the session is a holiday. While the market is shut that cannot
+# change, so it is cached far longer than a real result; otherwise every refresh
+# pays the full download again to learn the same nothing. While the market is
+# open the answer can flip at any moment, so it keeps the normal TTL.
+_DAILY_BATCH_EMPTY_TTL = 900.0
+_DAILY_BATCH_CACHE: dict[tuple, tuple[float, dict, dict]] = {}
+_DAILY_BATCH_LOCK = threading.Lock()
+
+# How long a stored close or volume for the *live* session may be reused. Short
+# enough that Price and RVOL still track the market, long enough that
+# back-to-back refreshes skip the Yahoo round-trip entirely.
+_LIVE_DAILY_TTL = 60.0
+
+
+def _fetch_daily_batch(symbols: list[str], session: date,
+                       workers: int = 8,
+                       universe: str | None = None
+                       ) -> tuple[dict[str, float], dict[str, float]]:
+    """Yahoo's close and volume for one session, in a single download.
+
+    Returns ``(closes, volumes)``. Both come from the same `yf.download` call,
+    so the second lookup is free. Results are cached for `_DAILY_BATCH_TTL`
+    seconds, keyed by universe and session — the symbol set is deliberately not
+    part of the key, because a refresh asks for the same universe twice (once
+    for closes, once for volumes) and a partial first request would otherwise
+    miss the cache.
+    """
     if not symbols:
-        return {}
+        return {}, {}
+    key = (universe or "", session.isoformat())
+    now = time.monotonic()
+    with _DAILY_BATCH_LOCK:
+        hit = _DAILY_BATCH_CACHE.get(key)
+        if hit is not None:
+            cached_closes, cached_volumes = hit[1], hit[2]
+            empty = not cached_closes and not cached_volumes
+            ttl = _DAILY_BATCH_TTL
+            if empty and not _market_open(universe):
+                ttl = _DAILY_BATCH_EMPTY_TTL
+            if now - hit[0] < ttl:
+                # An empty result is a valid answer — Yahoo has no row for this
+                # session yet — and must be reused too, otherwise every refresh
+                # pays the full download again for nothing.
+                if empty:
+                    return cached_closes, cached_volumes
+                # Only reuse when the cache actually covers what was asked for.
+                if all(s.upper() in cached_closes or s.upper() in cached_volumes
+                       for s in symbols):
+                    return cached_closes, cached_volumes
+
     yahoo_symbols = {
         symbol: _intraday_yahoo_symbol(universe, symbol)
         for symbol in symbols
@@ -1360,9 +1786,9 @@ def _fetch_daily_closes(symbols: list[str], session: date,
             timeout=60,
         )
     except Exception:
-        return {}
+        return {}, {}
     if frame is None or frame.empty:
-        return {}
+        return {}, {}
     if isinstance(frame.columns, pd.MultiIndex):
         level = next(
             (lv for lv in range(frame.columns.nlevels)
@@ -1371,11 +1797,12 @@ def _fetch_daily_closes(symbols: list[str], session: date,
             None,
         )
         if level is None:
-            return {}
+            return {}, {}
     else:
         level = None
 
     closes: dict[str, float] = {}
+    volumes: dict[str, float] = {}
     for symbol, yahoo_symbol in yahoo_symbols.items():
         try:
             if level is None:
@@ -1384,19 +1811,28 @@ def _fetch_daily_closes(symbols: list[str], session: date,
                 sub = frame.xs(yahoo_symbol, axis=1, level=level, drop_level=True)
         except (KeyError, ValueError):
             continue
+        if "Close" not in sub.columns:
+            continue
         sub = sub.dropna(subset=["Close"])
         if sub.empty:
             continue
         index = pd.to_datetime(sub.index)
         if index.tz is not None:
             index = index.tz_convert(_INDIA_ZONE).tz_localize(None)
-        match = sub.loc[index.normalize() == pd.Timestamp(session), "Close"]
+        match = sub.loc[index.normalize() == pd.Timestamp(session)]
         if match.empty:
             continue
-        value = float(match.iloc[-1])
+        value = float(match["Close"].iloc[-1])
         if np.isfinite(value) and value > 0:
             closes[symbol.upper()] = value
-    return closes
+        if "Volume" in match.columns:
+            volume = float(match["Volume"].iloc[-1])
+            if np.isfinite(volume) and volume > 0:
+                volumes[symbol.upper()] = volume
+
+    with _DAILY_BATCH_LOCK:
+        _DAILY_BATCH_CACHE[key] = (time.monotonic(), closes, volumes)
+    return closes, volumes
 
 
 def _previous_closes(symbols: list[str],
@@ -1459,6 +1895,13 @@ def _session_closes(symbols: list[str], session: date,
         return {}
 
     closes = _cached_daily_closes(session, universe)
+    # While the session is still live, a cached "close" for it is only as fresh
+    # as the moment it was first fetched. Rather than dropping the cache — which
+    # forces a Yahoo round-trip on every refresh — reuse it while it is younger
+    # than the TTL, so back-to-back refreshes are free but Price still tracks
+    # the live market.
+    if session == _latest_session_date(universe) and _market_open(universe):
+        closes = _cached_daily_closes_fresh(session, universe, _LIVE_DAILY_TTL)
     wanted = [s for s in symbols if s.upper() not in closes]
     if not wanted:
         return closes
@@ -1495,14 +1938,16 @@ def _latest_volumes(symbols: list[str],
     official figure. RVOL compares today's volume against a 20-day average, so
     that shortfall lands directly in the column.
 
-    The daily bars are not used here: their newest row is the session still in
-    progress, so its volume is a snapshot from whenever `update-data` ran.
+    The daily bars are not used while the session is live: their newest row is
+    the session still in progress, so its volume is a snapshot from whenever
+    `update-data` ran. Once the session has closed that row is final, so the
+    bars become the cheapest and most accurate source and no download is needed.
     """
     session = _latest_session_date(universe)
     if session is None:
         return {}
     return _session_volumes(symbols, session, universe, workers,
-                            allow_files=False)
+                            allow_files=not _market_open(universe))
 
 
 def _session_volumes(symbols: list[str], session: date,
@@ -1538,69 +1983,21 @@ def _session_volumes(symbols: list[str], session: date,
             else:
                 wanted.append(symbol)
 
+    # A live session's volume is still growing, so a stored value is only
+    # reusable while it is recent. Same TTL as the close: back-to-back refreshes
+    # then cost nothing, but RVOL still tracks the market.
+    if wanted and session == _latest_session_date(universe) and _market_open(universe):
+        cached = _cached_daily_volumes_fresh(session, universe, _LIVE_DAILY_TTL)
+        for symbol in list(wanted):
+            value = cached.get(symbol.upper())
+            if value is not None:
+                volumes[symbol.upper()] = value
+                wanted.remove(symbol)
+
     if wanted:
-        volumes.update(_fetch_daily_volumes(wanted, session, workers, universe))
-    return volumes
-
-
-def _fetch_daily_volumes(symbols: list[str], session: date,
-                         workers: int = 8,
-                         universe: str | None = None) -> dict[str, float]:
-    """Yahoo's official volume for one session, for the symbols that need it."""
-    if not symbols:
-        return {}
-    yahoo_symbols = {
-        symbol: _intraday_yahoo_symbol(universe, symbol)
-        for symbol in symbols
-    }
-    try:
-        frame = yf.download(
-            tickers=list(yahoo_symbols.values()),
-            period="7d",
-            interval="1d",
-            auto_adjust=True,
-            group_by="ticker",
-            progress=False,
-            threads=max(1, min(workers, len(symbols))),
-            timeout=60,
-        )
-    except Exception:
-        return {}
-    if frame is None or frame.empty:
-        return {}
-    if isinstance(frame.columns, pd.MultiIndex):
-        level = next(
-            (lv for lv in range(frame.columns.nlevels)
-             if set(map(str, frame.columns.get_level_values(lv)))
-             & set(yahoo_symbols.values())),
-            None,
-        )
-        if level is None:
-            return {}
-    else:
-        level = None
-
-    volumes: dict[str, float] = {}
-    for symbol, yahoo_symbol in yahoo_symbols.items():
-        try:
-            if level is None:
-                sub = frame
-            else:
-                sub = frame.xs(yahoo_symbol, axis=1, level=level, drop_level=True)
-        except (KeyError, ValueError):
-            continue
-        sub = sub.dropna(subset=["Volume"])
-        if sub.empty:
-            continue
-        index = pd.to_datetime(sub.index)
-        if index.tz is not None:
-            index = index.tz_convert(_INDIA_ZONE).tz_localize(None)
-        match = sub.loc[index.normalize() == pd.Timestamp(session), "Volume"]
-        if match.empty:
-            continue
-        value = float(match.iloc[-1])
-        if np.isfinite(value) and value > 0:
-            volumes[symbol.upper()] = value
+        fetched = _fetch_daily_volumes(wanted, session, workers, universe)
+        volumes.update(fetched)
+        _store_daily_volumes(session, fetched, universe)
     return volumes
 
 
@@ -1655,7 +2052,9 @@ def _daily_bars(symbol: str, universe: str | None = None,
         return None
 
     path = market_config(market)["bars"]
-    frame = storage.read_bars(path, symbol.upper())
+    # Only the tail is needed: the longest daily window is Stoch RSI's ~36
+    # sessions, so reading the ticker's entire history is wasted I/O.
+    frame = storage.read_bars(path, symbol.upper(), limit=_DAILY_READ_LIMIT)
     if frame is not None and not frame.empty:
         required = {"Open", "High", "Low", "Close", "Volume"}
         if not required.issubset(frame.columns):
@@ -1752,18 +2151,136 @@ def _daily_indicator_values(symbol: str,
     RVOL by 6-26%.
     """
     daily = _daily_bars(symbol, universe, latest_volume)
-    if daily is None or len(daily) < 2:
-        return None
+    computed: dict = {}
+    if daily is not None and len(daily) >= 2:
+        try:
+            values = _intraday_indicators(daily, daily, None)
+        except (KeyError, ValueError, TypeError):
+            values = None
+        if values is not None:
+            computed = {
+                "adx": values["adx"],
+                "rvol": values["rvol"],
+                "macd": values["macd"],
+                "stoch_rsi": values["stoch_rsi"],
+            }
+
+    # A frame with enough sessions for every rolling window is authoritative.
+    enough = daily is not None and len(daily) >= _DAILY_INDICATOR_MIN_BARS
+    if enough and not _missing(computed):
+        return computed
+
+    # Otherwise the scan table is the better source: it stores the same four
+    # indicators computed over each ticker's full daily history. That matters
+    # most for a short frame, where five intraday sessions aggregated into daily
+    # candles put MACD on a completely different scale from the real series.
+    fallback = _scan_indicator_values(symbol, universe)
+    if fallback is None:
+        if not enough:
+            _report_short_history(symbol, universe)
+        return computed or None
+    if not enough:
+        return fallback
+    # Enough sessions but a blank cell: keep the computed values and fill gaps.
+    merged = dict(fallback)
+    merged.update({key: value for key, value in computed.items()
+                   if not pd.isna(value)})
+    return merged
+
+
+def _missing(values: dict) -> bool:
+    """True when any of the four daily indicators came out NaN."""
+    return any(pd.isna(values.get(key))
+               for key in ("adx", "rvol", "macd", "stoch_rsi"))
+
+
+def _report_short_history(symbol: str, universe: str | None) -> None:
+    """Record a symbol that has no daily history from either source.
+
+    A single scan touches every symbol, so the list is de-duplicated and the
+    write is best effort: diagnostics must never turn a table render into a 500.
+    """
+    if symbol in _SHORT_HISTORY_REPORTED:
+        return
+    _SHORT_HISTORY_REPORTED.add(symbol)
     try:
-        values = _intraday_indicators(daily, daily, None)
-    except (KeyError, ValueError, TypeError):
+        _write_error_report("intraday_short_history.json", {
+            "universe": universe,
+            "symbols": sorted(_SHORT_HISTORY_REPORTED),
+            "needed": f"{_DAILY_INDICATOR_MIN_BARS}+ daily bars "
+                      "for ADX/RVOL/S-RSI",
+            "fix": "pixi run update-data",
+        })
+    except Exception:  # noqa: BLE001 - diagnostics never break a scan
+        log.warning("%s has no daily history for ADX/RVOL/S-RSI", symbol)
+
+
+def _scan_indicator_values(symbol: str,
+                           universe: str | None = None) -> dict | None:
+    """The same four indicators, taken from the daily scan table.
+
+    `update-data` computes ADX, RVOL, MACD and S-RSI over each ticker's full
+    daily history and writes them to `<Market>_Table_Data.sqlite3`. That history
+    is often missing from the chart database the intraday code reads (the S&P
+    500 chart file held 161 of 503 symbols), so this is what keeps those
+    columns populated for the rest.
+
+    Returns None when the scan table has no row for the symbol either.
+    """
+    table = _scan_indicator_table(universe)
+    if table is None:
         return None
-    return {
-        "adx": values["adx"],
-        "rvol": values["rvol"],
-        "macd": values["macd"],
-        "stoch_rsi": values["stoch_rsi"],
-    }
+    return table.get(symbol.upper())
+
+
+def _scan_indicator_table(universe: str | None) -> dict[str, dict] | None:
+    """Every symbol's four daily indicators, read once per scan-table version.
+
+    A scan asks for all ~500 symbols, so opening a connection per symbol would
+    dominate the request. The table is keyed by file mtime, so a fresh
+    `update-data` run is picked up without restarting the server.
+    """
+    global _SCAN_INDICATOR_CACHE
+    try:
+        market = _universe_daily_market(universe)
+        if market is None:
+            return None
+        path = market_config(market)["table"]
+        stamp = path.stat().st_mtime_ns
+    except (ValueError, KeyError, OSError):
+        return None
+
+    with _SCAN_INDICATOR_LOCK:
+        cached = _SCAN_INDICATOR_CACHE
+        if cached is not None and cached[0] == path and cached[1] == stamp:
+            return cached[2]
+
+    values: dict[str, dict] = {}
+    connection = None
+    try:
+        connection = sqlite3.connect(path, timeout=30)
+        for row in connection.execute(
+            'SELECT symbol, ADX, RVOL, MACD, "S-RSI" FROM scan_table'
+        ):
+            if row[0] is None:
+                continue
+            values[str(row[0]).upper()] = {
+                "adx": None if row[1] is None else float(row[1]),
+                "rvol": None if row[2] is None else float(row[2]),
+                "macd": None if row[3] is None else float(row[3]),
+                "stoch_rsi": None if row[4] is None else float(row[4]),
+            }
+    except (sqlite3.Error, pd.errors.DatabaseError, OSError):
+        return None
+    finally:
+        if connection is not None:
+            connection.close()
+    if not values:
+        return None
+
+    with _SCAN_INDICATOR_LOCK:
+        _SCAN_INDICATOR_CACHE = (path, stamp, values)
+    return values
 
 
 def _adx(bars: pd.DataFrame) -> float:
@@ -1788,13 +2305,15 @@ def _adx(bars: pd.DataFrame) -> float:
 def _intraday_indicators(bars: pd.DataFrame,
                          adx_bars: pd.DataFrame | None = None,
                          previous_close: float | None = None,
-                         latest_close: float | None = None) -> dict:
+                         latest_close: float | None = None,
+                         universe: str | None = None) -> dict:
     """Compute the latest ADX, relative volume, MACD line, Stoch RSI, and signals.
 
     `adx_bars` lets the caller pin ADX to a fixed timeframe (the table always
     uses 5-minute bars) while the other indicators follow the displayed bars.
     `previous_close` and `latest_close` are the official daily closes used by
-    the % column.
+    the % column. `universe` selects the exchange whose session boundaries the
+    VWAP, Distance and Signal columns reset on.
     """
     high, low, close = bars["High"], bars["Low"], bars["Close"]
     volume = bars["Volume"].fillna(0)
@@ -1812,11 +2331,11 @@ def _intraday_indicators(bars: pd.DataFrame,
         span=26, adjust=False
     ).mean()
     relative_volume = volume / volume.rolling(20, min_periods=20).mean().shift(1)
-    signal = _signal_state(bars)
+    signal = _signal_state(bars, universe)
     return {
         "signal": signal,
-        "distance": _ema_vwap_distance(bars),
-        "change_pct": _day_change_pct(bars, previous_close, latest_close),
+        "distance": _ema_vwap_distance(bars, universe),
+        "change_pct": _day_change_pct(bars, previous_close, latest_close, universe),
         "adx": adx,
         "rvol": relative_volume.iloc[-1],
         "macd": macd_line.iloc[-1],
@@ -1914,14 +2433,29 @@ def _compute_indicator_row(bars: pd.DataFrame,
     shown = _resample_intraday_bars(bars, interval)
     if shown.empty:
         raise ValueError("no bars at this interval")
-    indicators = _intraday_indicators(shown, None, previous_close, latest_close)
+    indicators = _intraday_indicators(shown, None, previous_close, latest_close,
+                                      universe)
+    # Log every crossover this ticker produced, so the chart can draw one arrow
+    # per signal at the exact minute it fired. Idempotent, so a re-run over the
+    # same bars adds nothing.
+    if symbol:
+        try:
+            _record_signals(symbol, shown, universe)
+        except (sqlite3.Error, OSError, ValueError):
+            # A logging failure must never break the refresh.
+            pass
     daily = _daily_indicator_values(symbol, universe, latest_volume) if symbol else None
     if daily is not None:
         indicators.update(daily)
-    # Price is the official close, matching what a screener or quote page
-    # reports. The last 1-minute bar stops at 15:29 and misses the closing
-    # auction, so it is only a fallback when no official close is available.
-    price = latest_close
+    # Price is the latest traded price. While the session is live that must be
+    # the newest intraday bar, otherwise the column would only move once a day.
+    # Outside trading hours the official close is correct (and is what a
+    # screener or quote page reports).
+    price = None
+    if _market_open(universe):
+        price = float(shown["Close"].iloc[-1])
+    if price is None or not np.isfinite(price) or price <= 0:
+        price = latest_close
     if price is None or not np.isfinite(price) or price <= 0:
         price = shown["Close"].iloc[-1]
     return {"price": price, **indicators}
@@ -2074,14 +2608,56 @@ def _open_intraday_cache(universe: str | None = None,
             symbol TEXT NOT NULL,
             session TEXT NOT NULL,
             close REAL NOT NULL,
+            updated_at TEXT,
             PRIMARY KEY (symbol, session)
         )
         """
+    )
+    # Every buy/sell crossover, stamped with the exact minute bar that produced
+    # it. The chart draws one arrow per row, so this is the durable record —
+    # the `signal` column on intraday_table only holds the latest state.
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS signal_log (
+            symbol TEXT NOT NULL,
+            timestamp INTEGER NOT NULL,
+            signal TEXT NOT NULL,
+            price REAL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (symbol, timestamp, signal)
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_signal_log_ts "
+        "ON signal_log(timestamp)"
     )
     # Older caches predate these columns; add them in place.
     columns = {
         row[1] for row in connection.execute("PRAGMA table_info(intraday_table)")
     }
+    close_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(daily_closes)")
+    }
+    # `updated_at` lets a live session reuse a close that is only seconds old
+    # instead of re-fetching it from Yahoo on every refresh.
+    if "updated_at" not in close_columns:
+        connection.execute(
+            "ALTER TABLE daily_closes ADD COLUMN updated_at TEXT")
+    # Official traded volume, stored the same way as the close: RVOL is the only
+    # column that needs it, and re-downloading it on every refresh was the
+    # single largest remaining cost once the close was cached.
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS daily_volumes (
+            symbol TEXT NOT NULL,
+            session TEXT NOT NULL,
+            volume REAL NOT NULL,
+            updated_at TEXT,
+            PRIMARY KEY (symbol, session)
+        )
+        """
+    )
     if "signal" not in columns:
         connection.execute("ALTER TABLE intraday_table ADD COLUMN signal TEXT")
     if "change_pct" not in columns:
@@ -2598,6 +3174,63 @@ def _resample_intraday_bars(bars: pd.DataFrame, interval: str) -> pd.DataFrame:
     return resampled.tz_convert("UTC")
 
 
+def _combined_bars(symbol: str, market: str,
+                   universe: str | None) -> pd.DataFrame | None:
+    """Daily candles stitched onto the cached minute bars.
+
+    The two sources overlap: the daily database holds a bar for every session
+    up to the last completed one, and the intraday cache holds minute bars for
+    the last few sessions. Stitching them naively would draw the same session
+    twice — once as a daily candle and again as a cluster of minute candles.
+
+    So the daily series is truncated to sessions strictly *before* the first
+    session the minute cache covers, and the minute bars supply everything from
+    there on. The result is one continuous, non-overlapping series: months of
+    daily candles, then a fine-grained tail.
+
+    Returns None when neither source has data.
+    """
+    daily = None
+    if _is_market(market):
+        daily = storage.read_bars(market_config(market)["bars"], symbol)
+    if daily is not None and not daily.empty:
+        daily = daily.copy()
+        daily.index = pd.to_datetime(daily.index).tz_localize(None).normalize()
+        daily = daily.sort_index()
+        daily = daily.dropna(subset=["Open", "High", "Low", "Close"])
+        daily = daily[~daily.index.duplicated(keep="last")]
+
+    minute = None
+    if universe is not None:
+        try:
+            minute = _read_intraday_cache(symbol, universe)
+        except Exception:
+            minute = None
+    if minute is not None and minute.empty:
+        minute = None
+
+    if minute is not None:
+        # The cache is UTC; the daily bars are naive local dates. Compare on
+        # the exchange's own calendar so a session never lands on two dates.
+        zone = _exchange_time_zone(market)
+        local_days = minute.index.tz_convert(zone).normalize()
+        first_minute_day = local_days.min().tz_localize(None)
+        if daily is not None and not daily.empty:
+            daily = daily[daily.index < first_minute_day]
+        # Re-index the minute bars onto naive local timestamps so both halves
+        # share one index type.
+        minute = minute.copy()
+        minute.index = minute.index.tz_convert(zone).tz_localize(None)
+
+    if daily is None or daily.empty:
+        return minute
+    if minute is None or minute.empty:
+        return daily
+    combined = pd.concat([daily, minute])
+    combined = combined[~combined.index.duplicated(keep="last")]
+    return combined.sort_index()
+
+
 def _intraday_bars(symbol: str, interval: str,
                    universe: str | None = None) -> pd.DataFrame | None:
     """Read one intraday universe's bars from its rolling SQLite cache."""
@@ -2630,10 +3263,13 @@ def intraday_nifty200_config():
 
 def _intraday_rows(records: list[dict],
                    indicator_rows: dict[str, dict | None],
-                   interval: str) -> tuple[list[list], list[tuple]]:
+                   interval: str,
+                   signal_counts: dict[str, dict[str, int]] | None = None
+                   ) -> tuple[list[list], list[tuple]]:
     """Turn per-symbol indicator dicts into table rows + snapshot rows."""
     rows = []
     snapshot_rows = []
+    counts = signal_counts or {}
     refreshed_at = datetime.now(timezone.utc).isoformat()
     for record in records:
         values = indicator_rows.get(record["symbol"].upper())
@@ -2642,10 +3278,13 @@ def _intraday_rows(records: list[dict],
                 "price": None, "signal": None, "change_pct": None, "adx": None,
                 "distance": None, "rvol": None, "macd": None, "stoch_rsi": None,
             }
+        tally = counts.get(record["symbol"].upper()) or {}
         merged = {
             "symbol": record["symbol"],
             "name": record.get("name", ""),
             "sector": record.get("sector", ""),
+            "buy_count": tally.get("buy", 0),
+            "sell_count": tally.get("sell", 0),
             **values,
         }
         rows.append([_py(merged[column["key"]]) for column in _INTRADAY_COLUMNS])
@@ -2721,9 +3360,14 @@ def _previous_indicator_rows(interval: str,
 def _build_intraday_response(interval: str, workers: int,
                              progress: Callable[[int, int], None] | None = None,
                              universe: str | None = None,
-                             timings: dict | None = None) -> dict:
+                             timings: dict | None = None,
+                             need_rvol: bool = True) -> dict:
     cfg = _universe_config(universe)
+    t_records = time.monotonic()
     records = _universe_records(universe)
+    if timings is not None:
+        timings.setdefault("phases", {})["read_records"] = round(
+            time.monotonic() - t_records, 3)
     cache = _sync_intraday_cache(workers, records, progress, universe, timings)
     symbols = [record["symbol"] for record in records]
     total = max(1, len(records) * 3)
@@ -2731,14 +3375,23 @@ def _build_intraday_response(interval: str, workers: int,
     t_indicators = time.monotonic()
     # Which tickers actually moved? One aggregate query answers it, and the
     # rest keep the indicator values already in the snapshot table.
+    t_fingerprint = time.monotonic()
     fingerprint = _intraday_fingerprint(symbols, universe)
+    t_previous = time.monotonic()
     previous = _previous_indicator_rows(interval, universe)
     # Official daily closes for both ends of the % ratio. The numerator matters
     # as much as the baseline: the last 1-minute bar stops at 15:29 and misses
     # the closing auction, so it is not the official close.
     previous_closes = _previous_closes(symbols, universe)
     latest_closes = _latest_closes(symbols, universe)
-    latest_volumes = _latest_volumes(symbols, universe)
+    # RVOL is the only column that needs the official traded volume, and it
+    # costs a Yahoo round-trip of its own. When the user has hidden it, skip
+    # the fetch entirely and let the column stay blank.
+    latest_volumes = _latest_volumes(symbols, universe) if need_rvol else {}
+    if timings is not None:
+        phases = timings.setdefault("phases", {})
+        phases["fingerprint"] = round(t_previous - t_fingerprint, 3)
+        phases["snapshot_read"] = round(time.monotonic() - t_previous, 3)
     indicator_rows: dict[str, dict | None] = {}
     stale = []
     # Every column the snapshot stores. A row missing any of them is not
@@ -2783,7 +3436,9 @@ def _build_intraday_response(interval: str, workers: int,
         timings["phases"]["indicators"] = round(
             time.monotonic() - t_indicators, 3)
 
-    rows, snapshot_rows = _intraday_rows(records, indicator_rows, interval)
+    rows, snapshot_rows = _intraday_rows(
+        records, indicator_rows, interval,
+        _signal_counts(universe, interval))
 
     t_snapshot = time.monotonic()
     connection = _open_intraday_cache(universe)
@@ -2805,6 +3460,10 @@ def _build_intraday_response(interval: str, workers: int,
     if timings is not None:
         timings["phases"]["snapshot_write"] = round(
             time.monotonic() - t_snapshot, 3)
+        # Everything after the download: the part that scales with ticker count
+        # rather than with the network.
+        timings["phases"]["compute_total"] = round(
+            time.monotonic() - t_indicators, 3)
 
     return {
         "market": "nifty200",
@@ -2833,6 +3492,7 @@ def _empty_intraday_response(interval: str, cfg: dict,
             record.get("name", ""),
             record.get("sector", ""),
             None, None, None, None, None, None, None, None,
+            0, 0,
         ]
         for record in records
     ]
@@ -2919,8 +3579,10 @@ def _build_cached_intraday_response(interval: str,
             "source_timezone": "Asia/Kolkata",
         }
         rows = []
+        counts = _signal_counts(universe, interval)
         for record in records:
             cached = cached_by_symbol.get(record["symbol"])
+            tally = counts.get(record["symbol"].upper()) or {}
             rows.append([
                 record["symbol"],
                 record.get("name", ""),
@@ -2933,6 +3595,8 @@ def _build_cached_intraday_response(interval: str,
                 _py(cached.macd) if cached else None,
                 _py(cached.stoch_rsi) if cached else None,
                 _py(cached.signal) if cached else None,
+                tally.get("buy", 0),
+                tally.get("sell", 0),
             ])
         refreshed_at = str(snapshot["refreshed_at"].iloc[0]) if "refreshed_at" in snapshot else datetime.now(timezone.utc).isoformat()
         return {
@@ -2960,6 +3624,7 @@ def _build_cached_intraday_response(interval: str,
         latest_volumes=_latest_volumes(symbols, universe))
     cached_stocks = sum(1 for values in indicator_rows.values() if values)
     cached_bars = _intraday_bar_count(symbols, universe)
+    counts = _signal_counts(universe, interval)
 
     for record in records:
         values = indicator_rows.get(record["symbol"].upper())
@@ -2968,10 +3633,13 @@ def _build_cached_intraday_response(interval: str,
                 "price": None, "signal": None, "change_pct": None, "adx": None,
                 "distance": None, "rvol": None, "macd": None, "stoch_rsi": None,
             }
+        tally = counts.get(record["symbol"].upper()) or {}
         merged = {
             "symbol": record["symbol"],
             "name": record.get("name", ""),
             "sector": record.get("sector", ""),
+            "buy_count": tally.get("buy", 0),
+            "sell_count": tally.get("sell", 0),
             **values,
         }
         rows.append([_py(merged[column["key"]]) for column in _INTRADAY_COLUMNS])
@@ -2996,19 +3664,109 @@ def _build_cached_intraday_response(interval: str,
 
 
 # ---- intraday timing log ---------------------------------------------------
-# Every intraday refresh (Live tick or Incremental Load) appends one row to
-# data/logs/intraday_timings.json, so worker counts can be compared over time.
-_TIMINGS_FILE = _LOGS_DIR / "intraday_timings.json"
+# Every incremental refresh appends one row to data/logs/incr_refresh_log.xlsx,
+# so worker counts and download times can be compared over time — and the file
+# opens directly in Excel. The UI reads the same workbook, so there is one
+# source of truth rather than a JSON mirror that can drift.
+_TIMINGS_FILE = _LOGS_DIR / "incr_refresh_log.xlsx"
 _TIMINGS_LOCK = threading.Lock()
 _TIMINGS_LIMIT = 500
+# Column order in the workbook. Kept in one place so the writer and the reader
+# cannot disagree about which cell holds what.
+_TIMINGS_COLUMNS = [
+    ("universe", "Universe"),
+    ("started_at", "Start"),
+    ("finished_at", "End"),
+    ("seconds", "Time (s)"),
+    ("download_seconds", "Download (s)"),
+    ("workers", "Workers"),
+    ("ok", "OK"),
+    # Per-stage breakdown, so a slow refresh can be attributed to the network,
+    # the indicator maths, or the SQLite write instead of guessed at.
+    ("lock_wait", "Lock wait (s)"),
+    ("download_wait", "DL wait (s)"),
+    ("parse_seconds", "Parse (s)"),
+    ("write_seconds", "Bars write (s)"),
+    ("fingerprint_seconds", "Fingerprint (s)"),
+    ("snapshot_read_seconds", "Snap read (s)"),
+    ("indicators_seconds", "Indicators (s)"),
+    ("snapshot_write_seconds", "Snap write (s)"),
+    ("compute_seconds", "Compute (s)"),
+    ("recomputed", "Recomputed"),
+    ("reused", "Reused"),
+    ("new_bars", "New bars"),
+]
 
 
 def _read_timings() -> list[dict]:
-    try:
-        raw = json.loads(_TIMINGS_FILE.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
+    """Every logged refresh, oldest first, read from the workbook.
+
+    A missing or unreadable file is treated as an empty log: the timing record
+    is diagnostic, so it must never break a refresh or the UI.
+    """
+    if not _TIMINGS_FILE.exists():
         return []
-    return raw if isinstance(raw, list) else []
+    try:
+        from openpyxl import load_workbook
+        workbook = load_workbook(_TIMINGS_FILE, read_only=True, data_only=True)
+    except Exception:
+        return []
+    try:
+        sheet = workbook.active
+        rows = sheet.iter_rows(values_only=True)
+        try:
+            header = next(rows)
+        except StopIteration:
+            return []
+        # Map the sheet's own header back to our keys, so a column reordered by
+        # hand in Excel still reads correctly.
+        labels = {str(value).strip(): index
+                  for index, value in enumerate(header) if value is not None}
+        positions = {}
+        for key, label in _TIMINGS_COLUMNS:
+            if label in labels:
+                positions[key] = labels[label]
+        out = []
+        for values in rows:
+            if values is None or all(v is None for v in values):
+                continue
+            record = {}
+            for key, index in positions.items():
+                value = values[index] if index < len(values) else None
+                record[key] = value
+            if record.get("universe") is None:
+                continue
+            out.append(record)
+        return out
+    finally:
+        try:
+            workbook.close()
+        except Exception:
+            pass
+
+
+def _write_timings(rows: list[dict]) -> None:
+    """Rewrite the whole workbook from `rows` (oldest first).
+
+    Excel has no append API, so each write rebuilds the sheet. The log is
+    capped at `_TIMINGS_LIMIT` rows, which keeps the rewrite cheap.
+    """
+    from openpyxl import Workbook
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "refresh_log"
+    sheet.append([label for _key, label in _TIMINGS_COLUMNS])
+    for row in rows:
+        sheet.append([row.get(key) for key, _label in _TIMINGS_COLUMNS])
+    # Freeze the header and size the columns so the file is readable in Excel.
+    sheet.freeze_panes = "A2"
+    for index, (key, label) in enumerate(_TIMINGS_COLUMNS, start=1):
+        width = 22 if key in ("started_at", "finished_at") else max(10, len(label) + 2)
+        sheet.column_dimensions[sheet.cell(row=1, column=index).column_letter].width = width
+    _LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    temp = _TIMINGS_FILE.with_suffix(".xlsx.tmp")
+    workbook.save(temp)
+    os.replace(temp, _TIMINGS_FILE)
 
 
 def _record_intraday_timing(universe: str | None, started_at: datetime,
@@ -3019,36 +3777,64 @@ def _record_intraday_timing(universe: str | None, started_at: datetime,
         cfg = _universe_config(universe)
     except ValueError:
         return
+    finished = started_at + timedelta(seconds=float(seconds))
     row = {
         "universe": cfg["key"],
         "started_at": started_at.isoformat(timespec="seconds"),
+        "finished_at": finished.isoformat(timespec="seconds"),
         "seconds": round(float(seconds), 3),
         "workers": int(workers),
         "ok": bool(ok),
     }
+    # The Yahoo fetch time is the one phase worth surfacing on its own: it is
+    # the part of the job that depends on the network rather than the CPU, so
+    # it is what explains a slow refresh.
     if phases:
-        row["phases"] = phases
+        if phases.get("download") is not None:
+            row["download_seconds"] = round(float(phases["download"]), 3)
+        # Flatten the stage timings into their own columns. A workbook cell
+        # cannot hold a nested dict, and one column per stage is what makes the
+        # sheet sortable and filterable in Excel.
+        for key, column in (
+            ("lock_wait", "lock_wait"),
+            ("download_wait", "download_wait"),
+            ("parse", "parse_seconds"),
+            ("write", "write_seconds"),
+            ("fingerprint", "fingerprint_seconds"),
+            ("snapshot_read", "snapshot_read_seconds"),
+            ("indicators", "indicators_seconds"),
+            ("snapshot_write", "snapshot_write_seconds"),
+            ("compute_total", "compute_seconds"),
+        ):
+            if phases.get(key) is not None:
+                row[column] = round(float(phases[key]), 3)
+        for key, column in (
+            ("recomputed_symbols", "recomputed"),
+            ("reused_symbols", "reused"),
+            ("upsert_rows", "new_bars"),
+        ):
+            if phases.get(key) is not None:
+                row[column] = int(phases[key])
     try:
         with _TIMINGS_LOCK:
             rows = _read_timings()
             rows.append(row)
             rows = rows[-_TIMINGS_LIMIT:]
-            _LOGS_DIR.mkdir(parents=True, exist_ok=True)
-            temp = _TIMINGS_FILE.with_suffix(".json.tmp")
-            temp.write_text(json.dumps(rows, indent=2), encoding="utf-8")
-            os.replace(temp, _TIMINGS_FILE)
-    except OSError:
+            _write_timings(rows)
+    except Exception:
+        # A locked workbook (open in Excel) or a missing openpyxl must not fail
+        # the refresh that produced the timing.
         pass
 
 
 @app.get("/api/intraday/timings")
 def intraday_timings(universe: str | None = None, limit: int = 200):
-    """Timing history for the Log chart, oldest first."""
+    """Timing history for the refresh log, oldest first."""
     rows = _read_timings()
     if universe:
         rows = [r for r in rows if r.get("universe") == universe]
     limit = max(1, min(int(limit or 200), _TIMINGS_LIMIT))
-    return {"timings": rows[-limit:]}
+    return {"timings": rows[-limit:], "file": _TIMINGS_FILE.name}
 
 
 @app.delete("/api/intraday/timings")
@@ -3061,11 +3847,8 @@ def clear_intraday_timings(universe: str | None = None):
         else:
             rows = []
         try:
-            _LOGS_DIR.mkdir(parents=True, exist_ok=True)
-            temp = _TIMINGS_FILE.with_suffix(".json.tmp")
-            temp.write_text(json.dumps(rows, indent=2), encoding="utf-8")
-            os.replace(temp, _TIMINGS_FILE)
-        except OSError as exc:
+            _write_timings(rows)
+        except Exception as exc:
             return JSONResponse(
                 {"ok": False, "error": f"Could not clear timings: {exc}"},
                 status_code=500,
@@ -3074,7 +3857,8 @@ def clear_intraday_timings(universe: str | None = None):
 
 
 def _run_intraday_job(job_id: str, interval: str, workers: int,
-                      universe: str | None = None) -> None:
+                      universe: str | None = None,
+                      need_rvol: bool = True) -> None:
     started_at = datetime.now(timezone.utc)
     started_monotonic = time.monotonic()
     timings: dict = {}
@@ -3086,6 +3870,7 @@ def _run_intraday_job(job_id: str, interval: str, workers: int,
             ),
             universe=universe,
             timings=timings,
+            need_rvol=need_rvol,
         )
         cache = result["cache"]
         log = (
@@ -3128,7 +3913,8 @@ def _resolve_universe(universe: str | None) -> str | JSONResponse:
 
 
 def _start_intraday_job(interval: str, workers: int | None,
-                        universe: str | None) -> JSONResponse:
+                        universe: str | None,
+                        need_rvol: bool = True) -> JSONResponse:
     """Validate the request and start a progress-reporting intraday refresh."""
     if interval not in _INTRADAY_INTERVALS:
         return JSONResponse(
@@ -3144,12 +3930,13 @@ def _start_intraday_job(interval: str, workers: int | None,
             status_code=400,
         )
     return _start_progress_job(_run_intraday_job, interval, worker_count,
-                               key, key="intraday-" + key)
+                               key, need_rvol, key="intraday-" + key)
 
 
 def _run_intraday_sync(interval: str, workers: int | None,
                        universe: str | None,
-                       force: bool = False) -> dict | JSONResponse:
+                       force: bool = False,
+                       need_rvol: bool = True) -> dict | JSONResponse:
     """Synchronous intraday refresh, used by the Live polling path.
 
     Outside NSE trading hours Yahoo has no new bars, so the cached table is
@@ -3179,7 +3966,8 @@ def _run_intraday_sync(interval: str, workers: int | None,
     timings: dict = {}
     try:
         result = _build_intraday_response(
-            interval, worker_count, universe=key, timings=timings)
+            interval, worker_count, universe=key, timings=timings,
+            need_rvol=need_rvol)
         _record_intraday_timing(
             key, started_at, time.monotonic() - started_monotonic, worker_count,
             ok=True, phases=timings.get("phases"),
@@ -3250,24 +4038,28 @@ def indices_catalogue():
 @app.post("/api/intraday/{universe}/jobs")
 def start_intraday_universe_job(universe: str, interval: str = "1m",
                                 workers: int | None = None,
-                                force: bool = True):
+                                force: bool = True,
+                                need_rvol: bool = True):
     """Start an intraday refresh for one universe; poll the shared job status.
 
     This is the Incremental Load button, so it defaults to `force=true` and
-    always contacts Yahoo.
+    always contacts Yahoo. `need_rvol=false` skips the volume download when the
+    RVOL column is hidden.
     """
-    return _start_intraday_job(interval, workers, universe)
+    return _start_intraday_job(interval, workers, universe, need_rvol)
 
 
 @app.post("/api/intraday/{universe}")
 def intraday_universe(universe: str, interval: str = "5m",
-                      workers: int | None = None, force: bool = False):
+                      workers: int | None = None, force: bool = False,
+                      need_rvol: bool = True):
     """Refresh and cache one universe's 1-minute bars, then return indicators.
 
     `force=true` (the Incremental Load button) always contacts Yahoo; the Live
     poll leaves it off so a closed market costs nothing.
     """
-    return _run_intraday_sync(interval, workers, universe, force=force)
+    return _run_intraday_sync(interval, workers, universe, force=force,
+                              need_rvol=need_rvol)
 
 
 @app.get("/api/intraday/{universe}/cache")
@@ -3371,16 +4163,41 @@ def intraday_status():
 _RESAMPLE = {"1D": None, "1W": "W-FRI", "1M": "ME"}
 
 
-def _chart_time(timestamp, intraday: bool):
+def _chart_time(timestamp, intraday: bool, zone: str = "Asia/Kolkata"):
+    """One bar's time key: a date string for daily bars, epoch seconds otherwise.
+
+    An intraday key is absolute (epoch seconds), so a naive timestamp has to be
+    attached to the exchange's own clock before it is converted. Labelling a New
+    York bar as IST shifted the whole S&P 500 intraday series by 10.5 hours.
+    """
     if not intraday:
         return pd.Timestamp(timestamp).strftime("%Y-%m-%d")
     t = pd.Timestamp(timestamp)
     if t.tzinfo is None:
-        t = t.tz_localize("Asia/Kolkata")
+        t = t.tz_localize(zone)
     return int(t.timestamp())
 
 
-def _series(index, values, nd=2, intraday: bool = False):
+def _combined_chart_time(timestamp, zone: str = "Asia/Kolkata"):
+    """Time key for the combined series.
+
+    Lightweight Charts needs one consistent time type per series, so the whole
+    combined series is expressed in epoch seconds. A daily bar sits at the
+    session's opening bell, which keeps it ordered before that day's minute
+    bars instead of colliding with them at midnight.
+
+    Naive stamps are localised on the exchange's clock, not IST: an S&P 500
+    minute bar read as IST instead of New York time landed 10.5 hours early, so
+    the combined view showed 05:27 for a 15:57 ET bar.
+    """
+    t = pd.Timestamp(timestamp)
+    if t.tzinfo is None:
+        t = t.tz_localize(zone)
+    return int(t.timestamp())
+
+
+def _series(index, values, nd=2, intraday: bool = False,
+            combined: bool = False, zone: str = "Asia/Kolkata"):
     """[(date, value)] -> [{time, value}] with NaN dropped (Lightweight Charts
     rejects nulls, so gaps are simply omitted)."""
     out = []
@@ -3388,14 +4205,31 @@ def _series(index, values, nd=2, intraday: bool = False):
         if v is None or pd.isna(v):
             continue
         out.append({
-            "time": _chart_time(t, intraday),
+            "time": (_combined_chart_time(t, zone) if combined
+                     else _chart_time(t, intraday, zone)),
             "value": round(float(v), nd),
         })
     return out
 
 
+def _exchange_time_zone(market: str | None) -> str:
+    """The IANA zone of the exchange a market or universe trades on.
+
+    Every chart timestamp is epoch seconds, which is zone-less. The chart has to
+    know which clock to print those in, and the answer differs per universe: an
+    Indian list trades on IST and the S&P 500 on New York time. Falls back to
+    IST, which is where every other universe lives.
+    """
+    try:
+        source = market_config(market or _DEFAULT_UNIVERSE).get("source_market")
+    except (KeyError, ValueError):
+        source = None
+    return str(_US_ZONE if source == "us" else _INDIA_ZONE)
+
+
 def _chart_payload(market: str, symbol: str, currency: str, interval: str,
                    df: pd.DataFrame, intraday: bool = False) -> dict | JSONResponse:
+    combined = interval == _COMBINED_INTERVAL
     df.index = pd.to_datetime(df.index)
     if not intraday:
         df.index = df.index.tz_localize(None).normalize()
@@ -3416,7 +4250,9 @@ def _chart_payload(market: str, symbol: str, currency: str, interval: str,
         return JSONResponse(
             {"error": f"no usable price data for {symbol}"}, status_code=404)
 
-    rule = None if intraday else _RESAMPLE.get(interval.upper())
+    # The combined series is already at its final granularity (daily history
+    # plus minute tail), so it must never be resampled.
+    rule = None if (intraday or combined) else _RESAMPLE.get(interval.upper())
     if rule:
         df = df.resample(rule).agg({
             "Open": "first", "High": "max", "Low": "min",
@@ -3431,14 +4267,20 @@ def _chart_payload(market: str, symbol: str, currency: str, interval: str,
 
     close = df["Close"]
     vol = df["Volume"].fillna(0) if has_volume or intraday else None
+    # The exchange clock every epoch key and label is expressed in.
+    zone = _exchange_time_zone(market)
+    # The combined series mixes daily dates with minute timestamps, so it uses
+    # one epoch-seconds key for every bar.
+    time_of = (_combined_chart_time if combined
+               else (lambda t: _chart_time(t, intraday, zone)))
     candles = [{
-        "time": _chart_time(t, intraday),
+        "time": time_of(t, zone) if combined else time_of(t),
         "open": round(float(o), 2), "high": round(float(h), 2),
         "low": round(float(l), 2), "close": round(float(c), 2),
     } for t, o, h, l, c in zip(df.index, df["Open"], df["High"],
                                df["Low"], df["Close"])]
     volume = [] if vol is None else [
-        {"time": _chart_time(t, intraday), "value": int(v),
+        {"time": time_of(t, zone) if combined else time_of(t), "value": int(v),
          "color": "#26a69a80" if c >= o else "#ef535080"}
         for t, o, c, v in zip(df.index, df["Open"], df["Close"], vol)
     ]
@@ -3464,18 +4306,69 @@ def _chart_payload(market: str, symbol: str, currency: str, interval: str,
         "market": market,
         "symbol": symbol,
         "currency": currency,
+        # The exchange's IANA zone. The chart sends epoch seconds, and the
+        # library formats those in UTC unless told otherwise, so the client
+        # needs the zone to label the crosshair and the axis correctly.
+        "timeZone": _exchange_time_zone(market),
         "interval": interval.upper(),
         "bars": len(candles),
         "candles": candles,
         "volume": volume,
-        "sma20": _series(df.index, sma20, intraday=intraday),
-        "sma50": _series(df.index, sma50, intraday=intraday),
-        "sma200": _series(df.index, sma200, intraday=intraday),
-        "rsi14": _series(df.index, rsi14, 1, intraday),
-        "macd": _series(df.index, macd_line, 4, intraday),
-        "macdSignal": _series(df.index, macd_sig, 4, intraday),
-        "macdHist": _series(df.index, macd_hist, 4, intraday),
+        "sma20": _series(df.index, sma20, intraday=intraday, combined=combined,
+                         zone=zone),
+        "sma50": _series(df.index, sma50, intraday=intraday, combined=combined,
+                         zone=zone),
+        "sma200": _series(df.index, sma200, intraday=intraday, combined=combined,
+                          zone=zone),
+        "rsi14": _series(df.index, rsi14, 1, intraday, combined=combined,
+                         zone=zone),
+        "macd": _series(df.index, macd_line, 4, intraday, combined=combined,
+                        zone=zone),
+        "macdSignal": _series(df.index, macd_sig, 4, intraday, combined=combined,
+                              zone=zone),
+        "macdHist": _series(df.index, macd_hist, 4, intraday, combined=combined,
+                            zone=zone),
+        # Buy/sell arrows. Only the intraday and combined views have a signal
+        # log, because the crossover is a session-based intraday rule.
+        "signals": _chart_signals(symbol, market, interval, intraday, combined,
+                                  df),
     }
+
+
+def _chart_signals(symbol: str, market: str, interval: str,
+                   intraday: bool, combined: bool,
+                   df: pd.DataFrame | None = None) -> list[dict]:
+    """Every buy/sell crossover in the bars the chart is about to draw.
+
+    The crossovers are recomputed from the displayed frame rather than read
+    from `signal_log`. The log only grows while a refresh runs, so a ticker
+    whose bars were cached before the log existed would show almost no arrows —
+    and a chart of older history would show none at all. Recomputing means the
+    arrows always match the candles on screen, and the count is the full set of
+    signals in the visible range.
+
+    Each entry carries the bar time, the direction, and the candle's own
+    close so the arrow can be pinned to the bar it fired on.
+    """
+    if not (intraday or combined):
+        return []
+    universe = _chart_universe(market)
+    if universe is None:
+        return []
+    if df is None or df.empty:
+        return []
+    try:
+        crossovers = _signal_crossovers(df, universe)
+    except (sqlite3.Error, OSError, ValueError, KeyError):
+        return []
+    if not crossovers:
+        return []
+    # Only bars the chart actually contains can carry a marker; Lightweight
+    # Charts rejects a time the series does not hold.
+    present = {_chart_time(t, True, _exchange_time_zone(market))
+               for t in df.index}
+    return [{"time": ts, "signal": sig, "price": price}
+            for ts, sig, price in crossovers if ts in present]
 
 
 # The Intraday tab charts one universe at a time. The UI sends the universe key
@@ -3502,6 +4395,18 @@ def prices(market: str, symbol: str, interval: str = "1D"):
     # the daily market it maps to.
     index_key = market
     market = _DAILY_MARKET_BY_INDEX.get(market, market)
+    # The combined view: daily history plus the cached minute tail, in one
+    # series. It needs both sources, so it is resolved before the split below.
+    if interval == _COMBINED_INTERVAL:
+        universe = _chart_universe(index_key) or _chart_universe(market)
+        df = _combined_bars(symbol, market, universe)
+        if df is None or df.empty:
+            return JSONResponse(
+                {"error": f"no price data for {symbol}"}, status_code=404)
+        currency = (_universe_currency(universe) if universe is not None
+                    else market_config(market)["currency"])
+        return _chart_payload(market, symbol, currency, interval, df,
+                              intraday=True)
     # Every index in data/indices/ is both a daily market and an intraday
     # universe, so the requested interval decides which one serves the chart:
     # 1m/2m/5m come from the intraday cache, anything else from the daily bars.

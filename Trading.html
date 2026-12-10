@@ -2023,14 +2023,29 @@ function ColumnSelector({ columns, prefs, onChange, onReset }) {
 const CHART_PERIODS = ['1M', '3M', '6M', '1Y', '5Y', 'MAX'];
 const CHART_INTERVALS = ['1D', '1W', '1M'];
 const CHART_INTRADAY_INTERVALS = ['5m', '2m', '1m'];
+// The combined view: daily candles for the long history, then the cached
+// minute bars for the last few sessions, stitched into one series.
+const CHART_COMBINED_INTERVAL = '1D+1m';
 const PERIOD_BARS = { '1M': 22, '3M': 66, '6M': 132, '1Y': 252, '5Y': 1260, MAX: null };
-// Intraday API timestamps are Unix seconds; show NIFTY 200 labels in exchange time.
-const INTRADAY_TICK_FORMATTER = new Intl.DateTimeFormat('en-GB', {
-  timeZone: 'Asia/Kolkata',
-  hour: '2-digit',
-  minute: '2-digit',
-  hourCycle: 'h23',
-});
+// Intraday API timestamps are Unix seconds, which carry no zone. The backend
+// reports the exchange's IANA zone per chart (`timeZone`), and every label has
+// to be printed on that clock — Lightweight Charts formats raw timestamps in
+// UTC, so an NSE bar at 09:15 IST was being labelled 03:45.
+const TICK_FORMAT_CACHE = new Map();
+function exchangeClock(timeZone) {
+  const key = timeZone || 'Asia/Kolkata';
+  let fmt = TICK_FORMAT_CACHE.get(key);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-GB', {
+      timeZone: key,
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    });
+    TICK_FORMAT_CACHE.set(key, fmt);
+  }
+  return fmt;
+}
 
 // ---- TA-Lib indicator catalogue -------------------------------------------
 // Every function exported by talib-web (161 of them), grouped exactly as the
@@ -3172,6 +3187,21 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
   const [loading, setLoading] = useState(true);
   const [period, setPeriod] = useState('1Y');
   const [interval, setInterval] = useState(intraday ? (initialInterval || '5m') : '1D');
+  // The combined view is opt-in and remembered, so reopening the chart keeps
+  // whichever mode the user last chose.
+  const [combinedMode, setCombinedMode] = useState(() => {
+    try { return localStorage.getItem('trading.chartCombined.v1') === '1'; }
+    catch { return false; }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('trading.chartCombined.v1', combinedMode ? '1' : '0');
+    } catch { /* quota / private mode */ }
+  }, [combinedMode]);
+
+  // The combined view is intraday-shaped (epoch time keys, time axis) but is
+  // offered on both tabs, so it is tracked separately from `intraday`.
+  const combined = combinedMode;
 
   useEffect(() => {
     setInterval(intraday
@@ -3245,10 +3275,10 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
   // slider spans from these, so the handles bracket the visible data.
   const visibleCandles = useMemo(() => {
     if (!data || !data.candles) return [];
-    if (intraday) return data.candles;
+    if (intraday || combined) return data.candles;
     const n = PERIOD_BARS[period];
     return n == null ? data.candles : data.candles.slice(-n);
-  }, [data, period, intraday]);
+  }, [data, period, intraday, combined]);
 
   // Persist on every change so a reload keeps the user's models.
   useEffect(() => { saveModels(models); }, [models]);
@@ -3477,12 +3507,17 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
     const load = (showLoading) => {
       if (showLoading) setLoading(true);
       setError(null);
-      const requestInterval = intraday
-        ? (['1m', '2m', '5m'].includes(String(interval).toLowerCase())
-            ? String(interval).toLowerCase()
-            : '1m')
-        : interval;
-      fetch('/api/prices/' + market + '/' + encodeURIComponent(sym) + '?interval=' + requestInterval)
+      const requestInterval = combined
+        ? CHART_COMBINED_INTERVAL
+        : intraday
+          ? (['1m', '2m', '5m'].includes(String(interval).toLowerCase())
+              ? String(interval).toLowerCase()
+              : '1m')
+          : interval;
+      // The combined interval contains a "+", which a query string decodes as
+      // a space unless it is percent-encoded.
+      fetch('/api/prices/' + market + '/' + encodeURIComponent(sym) +
+            '?interval=' + encodeURIComponent(requestInterval))
         .then(async r => ({ ok: r.ok, b: await readJson(r) }))
         .then(({ ok, b }) => {
           if (dead) return;
@@ -3496,7 +3531,7 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
     return () => {
       dead = true;
     };
-  }, [sym, market, interval, intraday, live, liveRefreshVersion]);
+  }, [sym, market, interval, intraday, combined, live, liveRefreshVersion]);
 
   // ---- search universe: the market's scan rows, reduced to what the picker
   // needs. Fetched once per market so typing stays instant and offline.
@@ -3566,6 +3601,12 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
 
     if (chartRef.current) { chartRef.current.remove(); chartRef.current = null; }
 
+    // Every time label on this chart — axis ticks and the crosshair box alike —
+    // is printed on the exchange's own clock, which the backend reports with
+    // the payload.
+    const clock = exchangeClock(data.timeZone);
+    const tickFormat = (date) => clock.format(date);
+
     const css = getComputedStyle(document.documentElement);
     const tok = (n, fb) => (css.getPropertyValue(n) || '').trim() || fb;
     const ink = tok('--color-ink', '#e0e8e2');
@@ -3594,18 +3635,40 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
         borderColor: paneLine,
         rightOffset: 4,
         barSpacing: 6,
-        ...(intraday ? {
+        ...(intraday || combined ? {
           timeVisible: true,
           secondsVisible: false,
           tickMarkFormatter: (time) => (
             typeof time === 'number' && Number.isFinite(time)
-              ? INTRADAY_TICK_FORMATTER.format(new Date(time * 1000))
+              ? tickFormat(new Date(time * 1000))
               : ''
           ),
         } : {}),
       },
       crosshair: { mode: LC.CrosshairMode.Normal },
-      localization: { priceFormatter: (p) => p.toFixed(2) },
+      localization: {
+        priceFormatter: (p) => p.toFixed(2),
+        // The crosshair label (the box that follows the pointer on the time
+        // axis) bypasses tickMarkFormatter and is fed the raw bar time by
+        // localization.timeFormatter. Without this it was printed on the UTC
+        // clock — 03:45 for a 09:15 IST bar — while the axis ticks next to it
+        // read 09:15.
+        //
+        // Daily charts key their bars by calendar date instead of a timestamp,
+        // so those keep the library's own yyyy-mm-dd label. Every branch must
+        // return a string: the label renderer reads `.length` off the result.
+        timeFormatter: (time) => {
+          if (typeof time === 'number' && Number.isFinite(time)) {
+            return tickFormat(new Date(time * 1000));
+          }
+          if (typeof time === 'string') return time;
+          if (time && typeof time === 'object' && 'year' in time) {
+            const p = (n) => String(n).padStart(2, '0');
+            return time.year + '-' + p(time.month) + '-' + p(time.day);
+          }
+          return '';
+        },
+      },
     });
     chartRef.current = chart;
     timeScaleRef.current = chart.timeScale();
@@ -3613,7 +3676,7 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
     // colours the canvas actually received.
     window.__CHART_DEBUG = chart;
 
-    const n = intraday ? null : PERIOD_BARS[period];
+    const n = (intraday || combined) ? null : PERIOD_BARS[period];
     const tail = (arr) => (n == null ? arr : arr.slice(-n));
     const candles = tail(data.candles);
     if (!candles.length) return;
@@ -3634,6 +3697,35 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
     const zonePrim = makeZonePrimitive(() => runsRef.current, chart.timeScale());
     zonePrimRef.current = zonePrim;
     try { priceSeries.attachPrimitive(zonePrim); } catch {}
+
+    // ---- buy/sell arrows from the signal log
+    // A buy is a green arrow under the candle pointing up; a sell is a red
+    // arrow above it pointing down. Only bars that are actually on screen get
+    // a marker, because Lightweight Charts rejects a time the series does not
+    // contain.
+    if (Array.isArray(data.signals) && data.signals.length) {
+      const byTime = new Map(candles.map(c => [c.time, c]));
+      const markers = [];
+      for (const sig of data.signals) {
+        const bar = byTime.get(sig.time);
+        if (!bar) continue;
+        const isBuy = sig.signal === 'buy';
+        markers.push({
+          time: sig.time,
+          position: isBuy ? 'belowBar' : 'aboveBar',
+          color: isBuy ? '#22c55e' : '#ef4444',
+          shape: isBuy ? 'arrowUp' : 'arrowDown',
+          text: isBuy ? 'BUY' : 'SELL',
+          size: 2,
+        });
+      }
+      markers.sort((a, b) => (a.time > b.time ? 1 : a.time < b.time ? -1 : 0));
+      if (markers.length) {
+        try {
+          LC.createSeriesMarkers(priceSeries, markers);
+        } catch { /* markers are decorative; never break the chart */ }
+      }
+    }
 
     // ---- indicators (TA-Lib via WASM)
     const times = candles.map(c => c.time);
@@ -3741,8 +3833,20 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
     sizePanes();
     requestAnimationFrame(sizePanes);
 
-    if (prevRange) {
+    if (prevRange && !combined) {
       try { chart.timeScale().setVisibleLogicalRange(prevRange); } catch { chart.timeScale().fitContent(); }
+    } else if (combined) {
+      // The combined series spans decades of daily bars plus a few sessions of
+      // minute bars. Fitting all of it would squash the minute tail into a
+      // single pixel column, so open on the recent window instead: the last
+      // ~250 bars, which is the daily lead-in plus the whole minute tail.
+      // The saved range is deliberately ignored here — it belongs to the
+      // previous, differently-sized series and would point past the end.
+      const total = candles.length;
+      const windowBars = Math.min(total, 250);
+      chart.timeScale().setVisibleLogicalRange({
+        from: total - windowBars, to: total + 2,
+      });
     } else {
       chart.timeScale().fitContent();
     }
@@ -3768,11 +3872,19 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
     };
     // `dark` is a dependency because the chart is a canvas: the CSS tokens
     // cannot recolour it, so a theme flip has to rebuild it.
-  }, [data, period, active, talibReady, dark, customOverlays]);
+  }, [data, period, active, talibReady, dark, customOverlays, combined]);
 
   const last = data && data.candles.length ? data.candles[data.candles.length - 1] : null;
   const prev = data && data.candles.length > 1 ? data.candles[data.candles.length - 2] : null;
   const chg = last && prev ? ((last.close / prev.close - 1) * 100) : null;
+  // Company name for the charted ticker, taken from the scan universe the
+  // search box already loaded. Falls back to the API's own name when the
+  // ticker is not in that list (e.g. an index or a commodity).
+  const companyName = useMemo(() => {
+    const hit = universe.find(u => u.symbol === sym);
+    if (hit && hit.name) return hit.name;
+    return (data && data.name) || '';
+  }, [universe, sym, data]);
 
   const pill = (label, isActive, onClick) => h('button', {
     key: label, onClick,
@@ -3831,6 +3943,11 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
     },
       h('div', { className: 'flex min-w-0 items-baseline gap-2' },
         h(TickerSearch, { symbol: sym, universe, onPick: switchSymbol }),
+        // Company name, immediately left of the price.
+        companyName ? h('span', {
+          title: companyName,
+          className: 'max-w-[260px] truncate text-[13px] font-semibold text-ink',
+        }, companyName) : null,
         last ? h('span', { className: 'font-mono text-[14px] font-semibold text-ink' },
           last.close.toFixed(2) + ' ' + currency) : null,
         chg !== null ? h('span', {
@@ -3842,11 +3959,17 @@ function ChartModal({ symbol, market, currency, dark, active, setActive,
       h('div', {
         className: 'ml-auto flex min-w-0 flex-wrap items-center justify-end gap-3',
       },
-        !intraday ? h('div', { className: 'flex items-center gap-1' },
+        !intraday && !combined ? h('div', { className: 'flex items-center gap-1' },
           CHART_PERIODS.map(p => pill(p, period === p, () => setPeriod(p)))) : null,
         h('div', { className: 'flex items-center gap-1 border-l border-border/40 pl-2' },
           (intraday ? CHART_INTRADAY_INTERVALS : CHART_INTERVALS)
-            .map(iv => pill(iv, interval === iv, () => setInterval(iv)))),
+            .map(iv => pill(iv, !combined && interval === iv, () => {
+              setCombinedMode(false);
+              setInterval(iv);
+            })),
+          // The combined view: daily history stitched onto the cached minute
+          // tail, so one chart shows both the long trend and the recent detail.
+          pill('Daily + 1m', combined, () => setCombinedMode(m => !m))),
       // ---- indicator picker
       h('div', { className: 'relative border-l border-border/40 pl-2' },
         h('button', {
@@ -4378,11 +4501,17 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
                     intradayUniverse, intradayUniverses, onIndicesLoaded,
                     dark, onToggleTheme, intradayMaxWorkers, intradayCpuCount,
                     onIntradayWorkersChange,
-                    investmentSelected, intradaySelected, onCelebrate }) {
+                    investmentSelected, intradaySelected, onCelebrate,
+                    needRvol }) {
   const [open, setOpen] = useState(false);
-  // The Logs overlay lives outside the Config menu so closing the menu does
-  // not unmount it.
+  // The Logs panel lives outside the Config menu so closing the menu does
+  // not unmount it. `logsRef` anchors the panel under its button.
   const [logsOpen, setLogsOpen] = useState(false);
+  const logsRef = useRef(null);
+  // Bumped whenever a job finishes, so the open log panel reloads itself
+  // instead of waiting for the user to press Reload.
+  const [logsVersion, setLogsVersion] = useState(0);
+  const bumpLogs = () => setLogsVersion(v => v + 1);
   // Fire the full-screen burst when a load finishes. Kept as a local alias so
   // the three completion paths read the same.
   const celebrate = () => { if (onCelebrate) onCelebrate(); };
@@ -4589,6 +4718,7 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
     } finally {
       endJob(market);
       loadLastUpdated();
+      bumpLogs();
     }
   };
 
@@ -4614,6 +4744,9 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
       // The Incremental Load button always goes to Yahoo, even when the market
       // is shut; only the Live poll honours the session-hours gate.
       force: 'true',
+      // RVOL is the only column that needs the official volume download, so
+      // tell the server to skip it when the user has hidden that column.
+      need_rvol: needRvol === false ? 'false' : 'true',
     });
     try {
       const job = await pollProgressJob(
@@ -4633,6 +4766,7 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
     } finally {
       endJob(kind);
       loadFnoStatus();
+      bumpLogs();
     }
   };
 
@@ -4734,6 +4868,17 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
   };
 
   return h(React.Fragment, null,
+    // The Logs button sits beside Config rather than inside it, so the timings
+    // overlay is one click away instead of two.
+    h('button', {
+      type: 'button',
+      ref: logsRef,
+      onClick: () => setLogsOpen(o => !o),
+      title: 'Intraday refresh timings',
+      className: 'flex h-[34px] shrink-0 items-center gap-1.5 rounded-[7px] border-2 border-border ' +
+                 'bg-[#a78bfa] px-3 text-[12px] font-semibold text-[#04140a] transition-colors ' +
+                 'hover:bg-[#c4b5fd]',
+    }, 'Logs'),
     h('div', { ref: boxRef, className: 'relative' },
       h('button', {
         onClick: () => setOpen(o => !o),
@@ -4750,9 +4895,9 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
                    'border-2 border-border bg-surface shadow-[0_12px_32px_rgba(0,0,0,.45)]',
       },
       h('div', { className: 'flex max-h-[calc(100vh-140px)] flex-col gap-2 overflow-y-auto px-3 py-3' },
-        // ---- top row: theme, timing log, workers. These used to live in the
-        // header; they are settings rather than navigation, so they belong
-        // with the other load controls.
+        // ---- top row: theme and workers. These used to live in the header;
+        // they are settings rather than navigation, so they belong with the
+        // other load controls.
         h('div', { className: 'flex items-center gap-2' },
           h('button', {
             type: 'button',
@@ -4761,14 +4906,6 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
             className: 'theme-btn shrink-0 whitespace-nowrap rounded-[7px] border-2 border-border ' +
                        'px-3 py-1.5 text-[12px] font-semibold transition-colors',
           }, dark ? '☀ Light' : '☾ Dark'),
-          h('button', {
-            type: 'button',
-            onClick: () => { setOpen(false); setLogsOpen(true); },
-            title: 'Intraday refresh timings',
-            className: 'flex h-[34px] shrink-0 items-center gap-1.5 rounded-[7px] border-2 border-border ' +
-                       'bg-[#a78bfa] px-3 text-[12px] font-semibold text-[#04140a] transition-colors ' +
-                       'hover:bg-[#c4b5fd]',
-          }, 'Logs'),
           h('label', {
             title: intradayCpuCount
               ? 'Use the selected number of parallel workers for daily downloads, scan processing, and intraday 1-minute updates (' +
@@ -4820,6 +4957,8 @@ function DataLoad({ onIntradayData, onIntradayError, intradayWorkers,
       universe: intradayUniverse,
       open: logsOpen,
       onClose: () => setLogsOpen(false),
+      anchorRef: logsRef,
+      version: logsVersion,
     }));
 }
 
@@ -5030,7 +5169,7 @@ function Header({ activeTab, onTab, onClear,
                   indicesCatalogue, onIndicesLoaded,
                   investmentSelected, onInvestmentToggle,
                   intradaySelected, onIntradayToggle, onCelebrate,
-                  loadUniverse, hasLists }) {
+                  loadUniverse, hasLists, needRvol }) {
   // Market tabs: sized to fill the header bar, with a bright glow on hover.
   // The glow colour is a token so it reads well on both themes.
   // The Investment tab shows one index at a time; the dropdown picks it.
@@ -5168,6 +5307,7 @@ function Header({ activeTab, onTab, onClear,
         intradayMaxWorkers, intradayCpuCount, onIntradayWorkersChange,
         investmentSelected, intradaySelected,
         onCelebrate,
+        needRvol,
       }),
       h(ColumnSelector, {
         columns, prefs, onChange: onPrefsChange, onReset: onResetPrefs,
@@ -5180,19 +5320,21 @@ function Header({ activeTab, onTab, onClear,
 }
 
 /* ============================================================ timing log */
-// Bar chart of every intraday refresh: x = job start time, y = seconds it
-// took, with the duration above each bar and the worker count below the axis.
-// The rows are recorded by the backend (data/logs/intraday_timings.json), so
-// they survive a page reload and a server restart.
+// A compact dropdown listing the most recent intraday refreshes: when each one
+// started, how long it took, and how many workers it used. The rows are
+// recorded by the backend (data/logs/intraday_timings.json), so they survive a
+// page reload and a server restart.
 //
-// Rendered as a full-screen overlay portalled to <body> rather than a
-// dropdown: the Config menu clips its children, and the chart needs the whole
-// viewport to stay readable. `open`/`onClose` are owned by DataLoad so the
-// overlay outlives the menu that opened it.
-function TimingLog({ universe, open, onClose }) {
+// Portalled to <body> and positioned under the Logs button: the header clips
+// its children, so an absolutely-positioned panel inside it would be cut off.
+// `open`/`onClose` are owned by DataLoad so the panel outlives the button.
+function TimingLog({ universe, open, onClose, anchorRef, version }) {
   const [rows, setRows] = useState([]);
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [pos, setPos] = useState(null);
+  const panelRef = useRef(null);
+  const tableRef = useRef(null);
 
   const load = async () => {
     setLoading(true);
@@ -5211,15 +5353,66 @@ function TimingLog({ universe, open, onClose }) {
     }
   };
 
-  useEffect(() => { if (open) load(); }, [open, universe]);
+  // Reload when the panel opens, when the universe changes, and whenever a job
+  // finishes (`version` is bumped by the caller). The panel is only mounted
+  // while open, so this never polls in the background.
+  useEffect(() => { if (open) load(); }, [open, universe, version]);
 
-  // Escape closes the overlay, as does clicking the dimmed backdrop.
+  // Anchor the panel under the Logs button. The width is CSS `max-content`
+  // clamped to the viewport, so the panel hugs the table without a measuring
+  // pass — a measured width repeatedly came out one scrollbar-gutter short,
+  // which is what produced the horizontal scrollbar. Only the left offset is
+  // computed here, centring the panel on its button and clamping it on screen.
   useEffect(() => {
-    if (!open) return;
+    if (!open) return undefined;
+    const place = () => {
+      const el = anchorRef && anchorRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      const width = panelRef.current
+        ? panelRef.current.offsetWidth
+        : Math.min(400, window.innerWidth - 16);
+      const left = Math.min(
+        Math.max(8, r.left + r.width / 2 - width / 2),
+        window.innerWidth - width - 8);
+      setPos({ left: Math.round(left), top: Math.round(r.bottom + 6) });
+    };
+    place();
+    // The table only exists after the first render, so measure again once the
+    // rows have landed and the `max-content` width has settled.
+    const id = requestAnimationFrame(place);
+    // The panel's width is content-driven, so it can change without a window
+    // resize (a wider number lands, the log is cleared). Re-clamp the offset
+    // whenever that happens, otherwise a wider panel grows past the right edge.
+    const ro = panelRef.current ? new ResizeObserver(place) : null;
+    if (ro && panelRef.current) ro.observe(panelRef.current);
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      cancelAnimationFrame(id);
+      if (ro) ro.disconnect();
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [open, anchorRef, rows]);
+
+  // Escape closes it, as does a click anywhere outside the panel.
+  useEffect(() => {
+    if (!open) return undefined;
     const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    const onDoc = (e) => {
+      if (panelRef.current && !panelRef.current.contains(e.target) &&
+          !(anchorRef && anchorRef.current && anchorRef.current.contains(e.target))) {
+        onClose();
+      }
+    };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+    document.addEventListener('mousedown', onDoc);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('mousedown', onDoc);
+    };
+  }, [open, onClose, anchorRef]);
 
   const clear = async () => {
     try {
@@ -5241,150 +5434,107 @@ function TimingLog({ universe, open, onClose }) {
     return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
   };
 
-  // ---- chart geometry
-  const W = 1200, H = 420, PAD_L = 56, PAD_R = 20, PAD_T = 28, PAD_B = 96;
-  const plotW = W - PAD_L - PAD_R;
-  const plotH = H - PAD_T - PAD_B;
-  const maxSeconds = Math.max(1, ...rows.map(r => Number(r.seconds) || 0));
-  const niceMax = Math.ceil(maxSeconds / 5) * 5 || 5;
-  const slot = rows.length ? plotW / rows.length : plotW;
-  const barW = Math.max(3, Math.min(46, slot * 0.62));
-  const yTicks = [0, 0.25, 0.5, 0.75, 1].map(f => ({
-    value: niceMax * f,
-    y: PAD_T + plotH - plotH * f,
-  }));
-
-  const chart = rows.length ? h('svg', {
-    viewBox: '0 0 ' + W + ' ' + H,
-    className: 'h-auto w-full',
-    role: 'img',
-    'aria-label': 'Intraday refresh duration by start time',
-  },
-    // grid + y labels
-    yTicks.map(t => h('g', { key: 'y' + t.value },
-      h('line', {
-        x1: PAD_L, x2: W - PAD_R, y1: t.y, y2: t.y,
-        stroke: 'currentColor', strokeOpacity: 0.18, strokeWidth: 1,
-      }),
-      h('text', {
-        x: PAD_L - 8, y: t.y + 4, textAnchor: 'end',
-        className: 'fill-current text-[10px] opacity-70',
-      }, t.value.toFixed(0) + 's'))),
-    // bars
-    rows.map((r, i) => {
-      const seconds = Number(r.seconds) || 0;
-      const barH = Math.max(1, plotH * (seconds / niceMax));
-      const x = PAD_L + slot * i + (slot - barW) / 2;
-      const y = PAD_T + plotH - barH;
-      const cx = x + barW / 2;
-      // Thin the per-bar labels out when the bars get too narrow to read.
-      const labelled = rows.length <= 24 || i % Math.ceil(rows.length / 24) === 0;
-      return h('g', { key: 'b' + i },
-        h('rect', {
-          x, y, width: barW, height: barH, rx: 2,
-          fill: r.ok === false ? '#ef4444' : '#38bdf8',
-        },
-          h('title', null,
-            fmtTime(r.started_at) + ' · ' + seconds.toFixed(2) + 's · ' +
-            r.workers + ' workers')),
-        // duration above the bar
-        labelled ? h('text', {
-          x: cx, y: Math.max(PAD_T + 8, y - 4), textAnchor: 'middle',
-          className: 'fill-current text-[9px] font-semibold opacity-90',
-        }, (seconds < 10 ? seconds.toFixed(1) : seconds.toFixed(0)) + 's') : null,
-        // worker count just under the axis
-        labelled ? h('text', {
-          x: cx, y: PAD_T + plotH + 13, textAnchor: 'middle',
-          className: 'fill-current text-[9px] font-semibold opacity-80',
-        }, String(r.workers)) : null,
-        // start time below the worker row (thinned out when crowded)
-        labelled
-          ? h('text', {
-              x: cx, y: PAD_T + plotH + 30,
-              textAnchor: 'end',
-              transform: 'rotate(-45 ' + cx + ' ' + (PAD_T + plotH + 30) + ')',
-              className: 'fill-current text-[9px] opacity-70',
-            }, fmtTime(r.started_at))
-          : null);
-    }),
-    // axes
-    h('line', {
-      x1: PAD_L, x2: W - PAD_R, y1: PAD_T + plotH, y2: PAD_T + plotH,
-      stroke: 'currentColor', strokeOpacity: 0.5, strokeWidth: 1,
-    }),
-    h('text', {
-      x: PAD_L - 8, y: PAD_T - 10, textAnchor: 'end',
-      className: 'fill-current text-[10px] font-semibold opacity-80',
-    }, 'sec'),
-    h('text', {
-      x: PAD_L - 8, y: PAD_T + plotH + 13, textAnchor: 'end',
-      className: 'fill-current text-[10px] font-semibold opacity-80',
-    }, 'wrk'),
-    h('text', {
-      x: W - PAD_R, y: H - 6, textAnchor: 'end',
-      className: 'fill-current text-[10px] font-semibold opacity-80',
-    }, 'job start time')) : h('div', {
-      className: 'px-3 py-8 text-center text-[12px] text-muted',
-    }, loading ? 'Loading…' : 'No refreshes logged yet. Enable Live to record one.');
+  // The log stores a start time and a duration, so the end is derived when the
+  // workbook predates the `finished_at` column.
+  const endTime = (row) => {
+    if (row.finished_at) return fmtTime(row.finished_at);
+    const start = new Date(row.started_at);
+    if (isNaN(start.getTime())) return '';
+    const seconds = Number(row.seconds) || 0;
+    return fmtTime(new Date(start.getTime() + seconds * 1000).toISOString());
+  };
 
   if (!open) return null;
+  // Newest first, and only the last six are shown; the rest stay scrollable.
+  const recent = rows.slice().reverse();
+
   return ReactDOM.createPortal(h('div', {
-    className: 'fixed inset-0 z-[9000] flex items-center justify-center p-4',
+    ref: panelRef,
     role: 'dialog',
-    'aria-modal': 'true',
     'aria-label': 'Intraday refresh timings',
+    className: 'fixed z-[9000] flex flex-col overflow-hidden rounded-[10px] ' +
+               'border-2 border-border bg-surface shadow-[0_12px_32px_rgba(0,0,0,.5)] ' +
+               'w-max max-w-[calc(100vw-16px)]',
+    style: pos
+      ? { left: pos.left + 'px', top: pos.top + 'px' }
+      : { left: '-9999px', top: '0px', width: '400px' },
   },
-    // Clicking the dimmed backdrop closes the overlay.
     h('div', {
-      className: 'absolute inset-0 bg-black/70',
-      onClick: onClose,
-    }),
-    h('div', {
-      className: 'relative flex max-h-full w-full max-w-[1280px] flex-col overflow-hidden ' +
-                 'rounded-[12px] border-2 border-border bg-surface ' +
-                 'shadow-[0_24px_64px_rgba(0,0,0,.6)]',
+      className: 'flex shrink-0 items-center justify-between gap-2 border-b-2 border-border px-3 py-1.5',
     },
-      h('div', {
-        className: 'flex shrink-0 items-center justify-between gap-2 border-b-2 border-border px-4 py-2',
+      h('span', { className: 'truncate text-[11px] font-bold text-accent' },
+        'Refresh log' + (universe ? ' — ' + universe : '')),      h('div', { className: 'flex shrink-0 items-center gap-1' },
+        h('button', {
+          type: 'button', onClick: load,
+          title: 'Reload the log',
+          className: 'rounded-[5px] border-2 border-[#0284c7] bg-[#38bdf8] px-2.5 py-0.5 ' +
+                     'text-[10px] font-bold text-[#04140a] transition-colors hover:bg-[#7dd3fc]',
+        }, loading ? 'Reloading…' : 'Reload'),
+        h('button', {
+          type: 'button', onClick: clear,
+          title: 'Delete every logged refresh',
+          className: 'rounded-[5px] border-2 border-[#15803d] bg-[#22c55e] px-2 py-0.5 ' +
+                     'text-[10px] font-bold text-black transition-colors hover:bg-[#4ade80]',
+        }, 'Clear'),
+        h('button', {
+          type: 'button', onClick: onClose,
+          title: 'Close',
+          'aria-label': 'Close the refresh log',
+          className: 'rounded-[5px] border-2 border-[#ef4444] bg-[#ef4444] px-1.5 py-0.5 ' +
+                     'text-[10px] font-bold text-white transition-colors hover:bg-[#dc2626]',
+        }, '✕'))),
+    error ? h('div', {
+      role: 'alert',
+      className: 'shrink-0 border-b border-[#ef4444]/40 px-3 py-1 font-mono text-[10px] text-[#ef4444]',
+    }, error) : null,
+    // Five columns sized to their content: the table is `w-max`, so each column
+    // shrinks to its widest cell and the panel — also `w-max` — grows to fit.
+    // The scroller is vertical only; `overflow-x: hidden` is explicit because
+    // `overflow-y: auto` alone computes to `auto` on the other axis too, which
+    // is what put a horizontal scrollbar under the table. Every cell carries a
+    // right border so the columns are visually separated.
+    h('div', { className: 'overflow-y-auto overflow-x-hidden', style: { maxHeight: '186px' } },
+      recent.length ? h('table', {
+        ref: tableRef,
+        className: 'w-max border-collapse text-[11px]',
       },
-        h('span', { className: 'text-[13px] font-bold text-accent' },
-          'Intraday refresh timings' + (universe ? ' — ' + universe : '')),
-        h('div', { className: 'flex items-center gap-2' },
-          h('button', {
-            type: 'button', onClick: load,
-            className: 'rounded-[6px] border border-border px-2.5 py-1 text-[11px] ' +
-                       'font-semibold text-ink hover:bg-line',
-          }, loading ? 'Loading…' : 'Refresh'),
-          h('button', {
-            type: 'button', onClick: clear,
-            className: 'rounded-[6px] border border-[#ef4444]/60 px-2.5 py-1 text-[11px] ' +
-                       'font-semibold text-[#ef4444] hover:bg-[#ef4444]/10',
-          }, 'Clear'),
-          h('button', {
-            type: 'button', onClick: onClose,
-            title: 'Close the log window',
-            className: 'rounded-[6px] border-2 border-[#ef4444] bg-[#ef4444] px-3 py-1 ' +
-                       'text-[11px] font-bold text-white transition-colors hover:bg-[#dc2626]',
-          }, 'Close'))),
-      error ? h('div', {
-        role: 'alert',
-        className: 'shrink-0 border-b border-[#ef4444]/40 px-4 py-2 font-mono text-[11px] text-[#ef4444]',
-      }, error) : null,
-      h('div', { className: 'min-h-0 flex-1 overflow-auto px-3 py-3 text-ink' }, chart),
-      rows.length ? h('div', {
-        className: 'max-h-[220px] shrink-0 overflow-auto border-t-2 border-border',
-      },
-        h('table', { className: 'w-full text-[11px]' },
-          h('thead', null, h('tr', { className: 'text-left text-muted' },
-            h('th', { className: 'px-3 py-1' }, 'Incr job start time'),
-            h('th', { className: 'px-3 py-1 text-right' }, 'Seconds'),
-            h('th', { className: 'px-3 py-1 text-right' }, 'Workers'))),
-          h('tbody', null, rows.slice().reverse().map((r, i) =>
-            h('tr', { key: 'r' + i, className: 'border-t border-hline' },
-              h('td', { className: 'px-3 py-1 font-mono' }, fmtTime(r.started_at)),
-              h('td', { className: 'px-3 py-1 text-right font-mono' },
-                Number(r.seconds).toFixed(2)),
-              h('td', { className: 'px-3 py-1 text-right font-mono' }, String(r.workers))))))) : null)),
+        h('thead', null, h('tr', { className: 'text-left text-muted' },
+          h('th', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 font-semibold' }, 'Start'),
+          h('th', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 font-semibold' }, 'End'),
+          h('th', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 text-right font-semibold' }, 'Download'),
+          h('th', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 text-right font-semibold' }, 'DL wait'),
+          h('th', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 text-right font-semibold' }, 'Parse'),
+          h('th', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 text-right font-semibold' }, 'Bars wr'),
+          h('th', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 text-right font-semibold' }, 'Indic'),
+          h('th', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 text-right font-semibold' }, 'Snap wr'),
+          h('th', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 text-right font-semibold' }, 'Time'),
+          h('th', { className: 'whitespace-nowrap px-1.5 py-1 text-right font-semibold' }, 'Workers'))),
+        h('tbody', null, recent.map((r, i) => {
+          const secs = (v) => (v == null ? '—' : Number(v).toFixed(2) + 's');
+          return h('tr', { key: 'r' + i, className: 'border-t border-hline' },
+            h('td', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 font-mono' },
+              fmtTime(r.started_at)),
+            h('td', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 font-mono' },
+              endTime(r)),
+            h('td', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 text-right font-mono' },
+              secs(r.download_seconds)),
+            h('td', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 text-right font-mono' },
+              secs(r.download_wait)),
+            h('td', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 text-right font-mono' },
+              secs(r.parse_seconds)),
+            h('td', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 text-right font-mono' },
+              secs(r.write_seconds)),
+            h('td', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 text-right font-mono' },
+              secs(r.indicators_seconds)),
+            h('td', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 text-right font-mono' },
+              secs(r.snapshot_write_seconds)),
+            h('td', { className: 'whitespace-nowrap border-r border-hline px-1.5 py-1 text-right font-mono' },
+              Number(r.seconds).toFixed(2) + 's'),
+            h('td', { className: 'whitespace-nowrap px-1.5 py-1 text-right font-mono' },
+              String(r.workers)));
+        })))
+        : h('div', { className: 'px-3 py-4 text-center text-[11px] text-muted' },
+            loading ? 'Loading…' : 'No refreshes logged yet.'))),
     document.body);
 }
 
@@ -6384,6 +6534,10 @@ function App() {
   const tabPrefs = prefs[activeTab] || EMPTY_PREFS;
   const tabFilters = columnFilters[activeTab] || EMPTY_FILTERS;
   const tabSort = columnSort[activeTab] || EMPTY_SORT;
+  // RVOL is the only intraday column that needs the official traded volume,
+  // which costs a Yahoo round-trip of its own. When the user has hidden it,
+  // tell the server to skip that download entirely.
+  const needRvol = !(tabPrefs.hidden || []).includes('rvol');
 
   const updateTabPrefs = (patch) => setPrefs(p => ({
     ...p,
@@ -6527,7 +6681,8 @@ function App() {
 
       if (!intradayLive) return;
       const response = await fetch(
-        base + '?interval=1m&workers=' + encodeURIComponent(intradayWorkers),
+        base + '?interval=1m&workers=' + encodeURIComponent(intradayWorkers) +
+          '&need_rvol=' + (needRvol === false ? 'false' : 'true'),
         { method: 'POST' });
       const body = await readJson(response);
       if (!response.ok) throw new Error(body.error || ('HTTP ' + response.status));
@@ -6552,7 +6707,7 @@ function App() {
     if (!intradayLive) return;
     const timer = setInterval(loadIntraday, 60 * 1000);
     return () => clearInterval(timer);
-  }, [activeTab, intradayLive, intradayWorkers, intradayWorkersReady, intradayUniverse]);
+  }, [activeTab, intradayLive, intradayWorkers, intradayWorkersReady, intradayUniverse, needRvol]);
 
   // Search filter only — Tabulator handles sorting itself (click a header).
   const filteredRows = useMemo(() => {

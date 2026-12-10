@@ -401,6 +401,27 @@ the crossover alone produced: on a typical FNO snapshot roughly a quarter of
 tickers pass all three checks. The whole computation is vectorised and costs
 about 1 ms per ticker.
 
+The intraday chart draws one arrow per signal: a green up arrow below the bar
+for a `buy`, a red down arrow above it for a `sell`. The arrows are recomputed
+from the bars the chart is about to draw (`_signal_crossovers` over the
+displayed frame), not read from the `signal_log` table. The log only grows
+while a refresh runs, so a ticker whose bars were cached before the log existed
+would have shown almost no arrows, and older history would have shown none.
+Recomputing means the arrows always match the candles on screen and the count
+is the full set of signals in the visible range.
+
+The **Buy** and **Sell** counter columns are computed the same way, from the
+same bars and at the same interval as the Signal column. They used to be a
+`GROUP BY` over `signal_log`, which caused two visible bugs: a ticker whose
+bars predated the log showed `0` even though its chart drew arrows, and the
+Signal column could read `buy` while the buy counter read `0`. The second
+happened because `_signal_state` confirmed the last *raw* crossover against the
+*latest* bar, while the log confirmed each crossover on its *own* bar. Both
+sides now walk the crossovers newest-first and take the first one that passed
+its own ORB/MACD confirmation, so the Signal column, the counters, and the
+chart's arrows always agree. `signal_log` is still written during refreshes but
+no longer backs any of the three.
+
 The FNO INDIA intraday universe is built from `data/FNO INDIA.json`, which is
 maintained outside the app. The Bhavcopy-based refresh flow has been removed,
 so no `data/Bhav.csv` file is needed. The app reads `symbol`, `company_name`,
